@@ -64,7 +64,10 @@ message Bundle {
   // AEAD associated data, so a ciphertext cannot be moved under another header.
   bytes ciphertext = 3;
   // 64-byte Ed25519 signature by the source over
-  // "dtnd/bundle/v1" || header || encapsulated_key || ciphertext.
+  //   "dtnd/bundle/v1" || uvarint(len(header)) || header
+  //   || uvarint(len(encapsulated_key)) || encapsulated_key || ciphertext
+  // The length prefixes stop bytes being shifted between fields without
+  // changing the signed message (internal/bundle.signedMessage).
   bytes signature = 4;
 
   // Fields below change at every hop and are therefore NOT signed.

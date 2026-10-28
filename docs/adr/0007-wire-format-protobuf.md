@@ -17,6 +17,10 @@ chose Protobuf over JSON. The relevant standard, BPv7, uses CBOR.
   as opaque `bytes`. Signatures and the bundle ID are computed over those exact bytes.
 - Bundle ID = first 16 bytes of SHA-256(header bytes) (`wire.BundleID`). The
   header contains (source, creation time, sequence number), as BPv7 does.
+- The sequence number is 64 random bits rather than a persisted counter:
+  it keeps (source, creation time, sequence) unique without state, and still
+  works if the clock jumps backwards (judgement; collision odds are about
+  2^-64 per pair of bundles from one source in the same millisecond).
 - dtnd is described as "BPv7-inspired, not interoperable".
 
 ## Evidence

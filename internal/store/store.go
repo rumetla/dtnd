@@ -1,0 +1,391 @@
+// Package store keeps bundles on disk so they survive restarts and power
+// loss (ADR 0005), plus the inbox of payloads delivered to this node.
+//
+// It knows nothing about cryptography: callers verify bundles first and pass
+// in the metadata the store needs to order and expire them.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Errors returned by the store; match them with errors.Is.
+var (
+	ErrNotFound = errors.New("store: not found")
+	// ErrFull means the store is full and the new bundle ranks lowest of all,
+	// so admitting it would evict something more important.
+	ErrFull = errors.New("store: full, bundle ranks lowest")
+)
+
+// Meta is what the store needs to know about a bundle.
+type Meta struct {
+	ID          []byte
+	Priority    int32 // dtnpb.Priority; higher is more important
+	Created     time.Time
+	Expires     time.Time
+	Destination []byte
+}
+
+// Entry is a stored bundle's metadata as listed by Bundles.
+type Entry struct {
+	Meta
+	Received time.Time
+	Size     int
+}
+
+// Message is a payload delivered to this node.
+type Message struct {
+	ID       []byte
+	Source   []byte
+	Priority int32
+	Created  time.Time
+	Received time.Time
+	Payload  []byte
+}
+
+// Limits bound the store. Zero means unlimited.
+type Limits struct {
+	MaxBundles int
+	MaxBytes   int64
+}
+
+// Stats summarizes the store.
+type Stats struct {
+	Bundles    int
+	Bytes      int64
+	ByPriority map[int32]int
+	Inbox      int
+}
+
+// PutResult reports what Put did.
+type PutResult struct {
+	Stored  bool     // false if the ID was already stored
+	Evicted [][]byte // IDs evicted to make room, lowest rank first
+}
+
+// Store is the interface the daemon uses, so the engine can be swapped (ADR 0005).
+type Store interface {
+	Put(ctx context.Context, m Meta, data []byte, now time.Time) (PutResult, error)
+	Get(ctx context.Context, id []byte) ([]byte, error)
+	Has(ctx context.Context, id []byte) (bool, error)
+	IDs(ctx context.Context) ([][]byte, error)
+	Bundles(ctx context.Context) ([]Entry, error)
+	Delete(ctx context.Context, id []byte) error
+	DeleteExpired(ctx context.Context, now time.Time) (int, error)
+	Deliver(ctx context.Context, m Message) (bool, error)
+	Inbox(ctx context.Context) ([]Message, error)
+	Stats(ctx context.Context) (Stats, error)
+	Close() error
+}
+
+// SQLite is the Store backed by one SQLite file.
+type SQLite struct {
+	db     *sql.DB
+	limits Limits
+}
+
+var _ Store = (*SQLite)(nil)
+
+const schemaVersion = 1
+
+// setSchemaVersion is a literal (PRAGMA cannot take bound parameters).
+const setSchemaVersion = "PRAGMA user_version = 1"
+
+// Pragmas applied to the connection. FULL is deliberate: phones lose power
+// (dead batteries), and with synchronous=NORMAL in WAL mode a committed
+// transaction can roll back after a power loss. FULL syncs the WAL after
+// every commit. See ADR 0005.
+var pragmas = []string{
+	"PRAGMA journal_mode = WAL",
+	"PRAGMA synchronous = FULL",
+	"PRAGMA busy_timeout = 5000",
+}
+
+const schema = `
+CREATE TABLE IF NOT EXISTS bundles (
+	id          BLOB PRIMARY KEY,
+	priority    INTEGER NOT NULL,
+	created_ms  INTEGER NOT NULL,
+	expires_ms  INTEGER NOT NULL,
+	received_ms INTEGER NOT NULL,
+	destination BLOB NOT NULL,
+	size        INTEGER NOT NULL,
+	data        BLOB NOT NULL
+);
+-- Eviction picks the lowest priority, then the oldest.
+CREATE INDEX IF NOT EXISTS bundles_rank ON bundles (priority, created_ms);
+CREATE INDEX IF NOT EXISTS bundles_expiry ON bundles (expires_ms);
+CREATE TABLE IF NOT EXISTS inbox (
+	id          BLOB PRIMARY KEY,
+	source      BLOB NOT NULL,
+	priority    INTEGER NOT NULL,
+	created_ms  INTEGER NOT NULL,
+	received_ms INTEGER NOT NULL,
+	payload     BLOB NOT NULL
+);
+`
+
+// Open opens (or creates) the store at path.
+func Open(path string, limits Limits) (*SQLite, error) {
+	db, err := sql.Open(driverName, path)
+	if err != nil {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	// One connection: SQLite allows a single writer anyway, this serializes
+	// all access without SQLITE_BUSY errors, and per-connection pragmas
+	// (synchronous) cannot be lost on a second connection.
+	db.SetMaxOpenConns(1)
+	s := &SQLite{db: db, limits: limits}
+	if err := s.init(context.Background()); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *SQLite) init(ctx context.Context) error {
+	for _, p := range pragmas {
+		if _, err := s.db.ExecContext(ctx, p); err != nil {
+			return fmt.Errorf("store: %s: %w", p, err)
+		}
+	}
+	// Check instead of trusting the driver: these are the durability guarantees.
+	var mode string
+	var sync int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+		return fmt.Errorf("store: read journal_mode: %w", err)
+	}
+	if err := s.db.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil {
+		return fmt.Errorf("store: read synchronous: %w", err)
+	}
+	if mode != "wal" || sync != 2 {
+		return fmt.Errorf("store: journal_mode=%s synchronous=%d, want wal and 2 (FULL)", mode, sync)
+	}
+
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("store: read schema version: %w", err)
+	}
+	if version > schemaVersion {
+		return fmt.Errorf("store: database schema v%d is newer than this dtnd (v%d)", version, schemaVersion)
+	}
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return fmt.Errorf("store: create schema: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, setSchemaVersion); err != nil {
+		return fmt.Errorf("store: set schema version: %w", err)
+	}
+	return nil
+}
+
+// Close closes the database.
+func (s *SQLite) Close() error { return s.db.Close() }
+
+// Put stores a bundle. If the store is over its limits afterwards, it evicts
+// the lowest-ranked bundles (priority ascending, then creation time
+// ascending). If the new bundle itself ranks lowest, nothing changes and
+// Put returns ErrFull.
+func (s *SQLite) Put(ctx context.Context, m Meta, data []byte, now time.Time) (PutResult, error) {
+	var res PutResult
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		r, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO bundles
+			(id, priority, created_ms, expires_ms, received_ms, destination, size, data)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			m.ID, m.Priority, m.Created.UnixMilli(), m.Expires.UnixMilli(), now.UnixMilli(), m.Destination, len(data), data)
+		if err != nil {
+			return err
+		}
+		if n, _ := r.RowsAffected(); n == 0 {
+			return nil // duplicate
+		}
+		res.Stored = true
+		for {
+			over, err := s.overLimits(ctx, tx)
+			if err != nil || !over {
+				return err
+			}
+			var victim []byte
+			err = tx.QueryRowContext(ctx,
+				`SELECT id FROM bundles ORDER BY priority ASC, created_ms ASC, id ASC LIMIT 1`).Scan(&victim)
+			if err != nil {
+				return err
+			}
+			if string(victim) == string(m.ID) {
+				res = PutResult{}
+				return ErrFull // rolls back the insert and any evictions
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM bundles WHERE id = ?`, victim); err != nil {
+				return err
+			}
+			res.Evicted = append(res.Evicted, victim)
+		}
+	})
+	if err != nil {
+		return PutResult{}, err
+	}
+	return res, nil
+}
+
+func (s *SQLite) overLimits(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if s.limits.MaxBundles == 0 && s.limits.MaxBytes == 0 {
+		return false, nil
+	}
+	var n int
+	var bytes int64
+	if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(size), 0) FROM bundles`).Scan(&n, &bytes); err != nil {
+		return false, err
+	}
+	return (s.limits.MaxBundles > 0 && n > s.limits.MaxBundles) ||
+		(s.limits.MaxBytes > 0 && bytes > s.limits.MaxBytes), nil
+}
+
+// Get returns a stored bundle's bytes.
+func (s *SQLite) Get(ctx context.Context, id []byte) ([]byte, error) {
+	var data []byte
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM bundles WHERE id = ?`, id).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return data, err
+}
+
+// Has reports whether a bundle is stored.
+func (s *SQLite) Has(ctx context.Context, id []byte) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM bundles WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// IDs lists stored bundle IDs in offer order: highest priority first, then
+// oldest first (ADR 0009). This is the summary vector.
+func (s *SQLite) IDs(ctx context.Context) ([][]byte, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM bundles ORDER BY priority DESC, created_ms ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		var id []byte
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// Bundles lists metadata of all stored bundles in offer order.
+func (s *SQLite) Bundles(ctx context.Context) ([]Entry, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, priority, created_ms, expires_ms, received_ms, destination, size
+		FROM bundles ORDER BY priority DESC, created_ms ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		var c, x, r int64
+		if err := rows.Scan(&e.ID, &e.Priority, &c, &x, &r, &e.Destination, &e.Size); err != nil {
+			return nil, err
+		}
+		e.Created, e.Expires, e.Received = time.UnixMilli(c), time.UnixMilli(x), time.UnixMilli(r)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// Delete removes a bundle; deleting a missing bundle is not an error.
+func (s *SQLite) Delete(ctx context.Context, id []byte) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM bundles WHERE id = ?`, id)
+	return err
+}
+
+// DeleteExpired removes bundles whose lifetime ended at or before now.
+func (s *SQLite) DeleteExpired(ctx context.Context, now time.Time) (int, error) {
+	r, err := s.db.ExecContext(ctx, `DELETE FROM bundles WHERE expires_ms <= ?`, now.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	n, err := r.RowsAffected()
+	return int(n), err //nolint:gosec // a row count fits in int
+}
+
+// Deliver records a payload addressed to this node. It returns false if the
+// bundle was already delivered, which makes duplicate deliveries harmless.
+func (s *SQLite) Deliver(ctx context.Context, m Message) (bool, error) {
+	r, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO inbox
+		(id, source, priority, created_ms, received_ms, payload) VALUES (?, ?, ?, ?, ?, ?)`,
+		m.ID, m.Source, m.Priority, m.Created.UnixMilli(), m.Received.UnixMilli(), m.Payload)
+	if err != nil {
+		return false, err
+	}
+	n, err := r.RowsAffected()
+	return n == 1, err
+}
+
+// Inbox lists delivered messages, newest first.
+func (s *SQLite) Inbox(ctx context.Context) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, source, priority, created_ms, received_ms, payload
+		FROM inbox ORDER BY received_ms DESC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		var m Message
+		var c, r int64
+		if err := rows.Scan(&m.ID, &m.Source, &m.Priority, &c, &r, &m.Payload); err != nil {
+			return nil, err
+		}
+		m.Created, m.Received = time.UnixMilli(c), time.UnixMilli(r)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// Stats summarizes the store.
+func (s *SQLite) Stats(ctx context.Context) (Stats, error) {
+	st := Stats{ByPriority: map[int32]int{}}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(size), 0) FROM bundles`).Scan(&st.Bundles, &st.Bytes); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM inbox`).Scan(&st.Inbox); err != nil {
+		return st, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT priority, count(*) FROM bundles GROUP BY priority`)
+	if err != nil {
+		return st, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p int32
+		var n int
+		if err := rows.Scan(&p, &n); err != nil {
+			return st, err
+		}
+		st.ByPriority[p] = n
+	}
+	return st, rows.Err()
+}
+
+func (s *SQLite) tx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}

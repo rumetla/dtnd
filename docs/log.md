@@ -2,6 +2,41 @@
 
 Newest first. Bring this to every supervisor meeting: done, blocked, next.
 
+## 2026-10-28 (Phase 1: single-node core, started ahead of schedule)
+
+**Done**
+
+- `internal/identity`: Ed25519 + X25519 keys in `identity.key` (0600, atomic
+  write, refuses world-readable files), node IDs, 96-character contact cards
+  with a checksum against typos.
+- `internal/bundle`: create (HPKE + Ed25519), verify (relays, no keys
+  needed), open (destination only). Tamper, forgery and field-shift tests.
+- `internal/store`: SQLite, WAL + synchronous=FULL (checked at open), TTL
+  sweep, priority-then-age eviction that never evicts for a lower-ranked
+  bundle, inbox. Pure-Go driver by default, CGo driver with `-tags cgosqlite`.
+- `internal/node` + `internal/api`: send/accept/deliver, expiry sweeper
+  tested on a fake clock (`testing/synctest`), local API on a Unix socket.
+- `dtnctl whoami | send | inbox | store`.
+- Phase 1 exit criterion met: `TestSurvivesSIGKILL` — bundle, inbox and
+  identity survive SIGKILL; a second daemon on the same directory is refused.
+
+**Changed from the plan, because of evidence**
+
+- Encryption and signing moved from Phase 3 to Phase 1: Go 1.26's standard
+  library made it small, and it avoids a plaintext interim format (ADR 0006).
+- Signature input got length prefixes after a test showed the plain
+  concatenation was ambiguous (ADR 0006).
+- `synchronous=FULL` instead of SQLite's WAL default, for power-loss
+  durability (ADR 0005).
+
+**Measured** (sandbox): create/verify/open 93/39/40 µs; durable insert
+0.26 ms; 1000-ID summary 0.55 ms; 800-byte payload frame 1071 B.
+
+**Open**
+
+- Benchmarks with the pure-Go SQLite driver on the laptop (`make bench`).
+- Phase 0 laptop checks still pending: `go.sum`, `make docker`, netem spike.
+
 ## Week of 2026-10-26 (Phase 0: foundations)
 
 **Done**

@@ -222,7 +222,12 @@ type Bundle struct {
 	// AEAD associated data, so a ciphertext cannot be moved under another header.
 	Ciphertext []byte `protobuf:"bytes,3,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
 	// 64-byte Ed25519 signature by the source over
-	// "dtnd/bundle/v1" || header || encapsulated_key || ciphertext.
+	//
+	//	"dtnd/bundle/v1" || uvarint(len(header)) || header
+	//	|| uvarint(len(encapsulated_key)) || encapsulated_key || ciphertext
+	//
+	// The length prefixes stop bytes being shifted between fields without
+	// changing the signed message (internal/bundle.signedMessage).
 	Signature []byte `protobuf:"bytes,4,opt,name=signature,proto3" json:"signature,omitempty"`
 	// Fields below change at every hop and are therefore NOT signed.
 	// Number of forwarding hops so far (loop and spread limit, as in Vahdat & Becker 2000).

@@ -1,7 +1,7 @@
 # 0006. HPKE + Ed25519, self-certifying node IDs
 
-- Status: Proposed (implemented in Phase 3; wire fields already reserved)
-- Date: 2026-10-28
+- Status: Accepted (implemented early, in Phase 1; key distribution and the AEAD benchmark remain for Phase 3)
+- Date: 2026-10-28, updated 2026-10-28 after implementation
 
 ## Context
 
@@ -20,8 +20,12 @@ key to the recipient.
 - Payloads are encrypted with **HPKE** (RFC 9180) in **Base mode**, suite
   DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / ChaCha20Poly1305, via Go's
   standard `crypto/hpke`. The serialized header is the AEAD associated data.
-- The source signs `"dtnd/bundle/v1" ‖ header ‖ encapsulated_key ‖ ciphertext`
-  with Ed25519. Relays verify the signature before storing a bundle.
+- The source signs `"dtnd/bundle/v1" ‖ uvarint(len(header)) ‖ header ‖
+  uvarint(len(enc)) ‖ enc ‖ ciphertext` with Ed25519. Relays verify the
+  signature before storing a bundle.
+- Keys live in `identity.key` (0600, written atomically); the daemon refuses
+  a key file others can read, as ssh does. A node's public keys are shared as a
+  96-character contact card (`dtn1:` + base64url of both keys + a 4-byte checksum).
 - Keys are learned from beacons, trust-on-first-use. Out-of-band
   verification (QR codes) is Design 2.
 
@@ -51,10 +55,24 @@ key to the recipient.
   ([encoding guide](https://protobuf.dev/programming-guides/encoding/)), so
   the signature covers the header bytes as the source produced them (ADR 0007).
 
-**Measured**
+**Measured** (`go test ./internal/bundle`, build sandbox, 2 vCPU)
 
-- `TestBundleBudget`: with a 32-byte encapsulated key, 16-byte tag and
-  64-byte signature, a bundle still fits 909 bytes of plaintext in one frame.
+- `TestCreateVerifyOpen`: a relay verifies a bundle with no keys of its own,
+  cannot open it (`ErrNotForMe`), and the plaintext does not appear in the
+  ciphertext; the destination opens it.
+- `TestTamperingIsDetected`: flipping a byte at the start, middle or end of
+  the header, encapsulated key, ciphertext or signature makes `Verify` fail.
+- `TestForgedSourceIsRejected`: keeping a victim's source ID with the
+  attacker's own keys and signature is rejected (ID does not match keys).
+- `TestSignedMessageIsUnambiguous`: shifting bytes across field boundaries
+  changes the signed message. Without the length prefixes it would not, which
+  is why they were added during implementation.
+- `TestMaxBundleFitsInFrame`: an 800-byte payload with real crypto output is
+  a 1071-byte frame (limit 1200).
+- Per bundle: create 93 µs, verify 39 µs, open 40 µs (`-bench .`).
+- Overhead: a 16-byte message became a 265-byte stored bundle; the fixed cost
+  is two 32-byte source keys, a 64-byte signature, a 32-byte encapsulated key,
+  a 16-byte tag and two 16-byte IDs.
 
 ## Counterarguments
 
@@ -78,6 +96,8 @@ key to the recipient.
 
 ## Consequences
 
+- Implemented ahead of the roadmap (Phase 3 → Phase 1) because the standard
+  library made it small and a plaintext interim format would have needed a migration.
 - Header gained `source_signing_key` and `source_kem_key` (64 bytes) so any
   relay can verify without a directory.
 - Encryption needs the destination's X25519 key, so a node can only send to

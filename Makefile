@@ -20,6 +20,14 @@ build: ## Build static binaries into bin/
 test: ## Run all tests with the race detector
 	go test -race -count=1 ./...
 
+.PHONY: test-cgo
+test-cgo: ## Run all tests with the CGo SQLite driver (needs gcc)
+	CGO_ENABLED=1 go test -race -count=1 -tags cgosqlite ./...
+
+.PHONY: bench
+bench: ## Benchmarks for crypto and the store (record results in ADR 0005/0006)
+	go test -run='^$$' -bench=. -benchtime=500x ./internal/bundle ./internal/store
+
 .PHONY: cover
 cover: ## Test with coverage; writes coverage.out and prints totals
 	go test -race -count=1 -coverprofile=coverage.out ./...
