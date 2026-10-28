@@ -1,0 +1,7 @@
+.git
+.github
+results
+docs
+*.test
+*.out
+coverage.*

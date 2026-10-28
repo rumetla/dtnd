@@ -1,0 +1,19 @@
+# golangci-lint v2 configuration (https://golangci-lint.run/docs/configuration/file/).
+version: "2"
+
+linters:
+  # standard = errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    - errorlint # wrapped errors compared with == instead of errors.Is
+    - gosec     # security footguns; we handle keys and untrusted input
+    - misspell
+    - unconvert
+  exclusions:
+    presets:
+      - std-error-handling # e.g. unchecked Close in defer
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

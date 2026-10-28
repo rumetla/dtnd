@@ -1,0 +1,123 @@
+// Wire format of dtnd, version 1.
+//
+// Inspired by the Bundle Protocol v7 (RFC 9171) but deliberately NOT
+// interoperable with it: BPv7 mandates CBOR, dtnd uses Protocol Buffers.
+// See docs/adr/0007-wire-format-protobuf.md for the reasoning.
+//
+// Every UDP datagram dtnd sends carries exactly one Frame, and every Frame
+// must serialize to at most 1200 bytes (internal/wire.MaxFrameSize, ADR 0003).
+//
+// Field-number rules (protobuf evolution): never reuse or renumber a field;
+// mark removed fields with `reserved`. Old parsers skip fields they do not
+// know, so adding fields is backward compatible.
+syntax = "proto3";
+
+package dtn.v1;
+
+option go_package = "github.com/rumetla/dtnd/internal/wire/dtnpb";
+
+// Priority decides the order bundles are offered in during a short contact
+// and the order they are evicted in when storage is full (ADR 0009).
+// Higher values are offered first and evicted last.
+enum Priority {
+  PRIORITY_UNSPECIFIED = 0; // treated as NORMAL by receivers
+  PRIORITY_NORMAL = 1;
+  PRIORITY_HIGH = 2;
+  PRIORITY_SOS = 3;
+}
+
+// BundleHeader is the immutable, signed part of a bundle.
+//
+// The source serializes it exactly once and every hop carries those bytes
+// unchanged in Bundle.header. Protobuf serialization is not deterministic, so
+// re-encoding a decoded header could produce different bytes and break the
+// signature; carrying the original bytes avoids that.
+message BundleHeader {
+  // 16-byte node ID of the source: first 16 bytes of
+  // SHA-256(signing_key || kem_key). Self-certifying, so no directory or CA.
+  bytes source = 1;
+  // 16-byte node ID of the final recipient.
+  bytes destination = 2;
+  // Source clock at creation, milliseconds since the Unix epoch.
+  uint64 created_unix_ms = 3;
+  // Per-source counter. (source, created_unix_ms, sequence) identifies one
+  // transmission request, as the creation timestamp does in RFC 9171.
+  uint64 sequence = 4;
+  // Seconds after created_unix_ms at which every node deletes the bundle.
+  uint32 lifetime_s = 5;
+  Priority priority = 6;
+  // Source's 32-byte Ed25519 public key and 32-byte X25519 public key. With
+  // both, any relay can check that `source` matches the keys and verify the
+  // signature without contacting anyone.
+  bytes source_signing_key = 7;
+  bytes source_kem_key = 8;
+}
+
+// Bundle is the unit dtnd stores, carries and forwards.
+message Bundle {
+  // Serialized BundleHeader, byte-for-byte as the source produced it.
+  bytes header = 1;
+  // HPKE (RFC 9180) encapsulated key for the destination: 32 bytes for
+  // DHKEM(X25519, HKDF-SHA256).
+  bytes encapsulated_key = 2;
+  // HPKE ciphertext of the application payload. The header bytes are the
+  // AEAD associated data, so a ciphertext cannot be moved under another header.
+  bytes ciphertext = 3;
+  // 64-byte Ed25519 signature by the source over
+  // "dtnd/bundle/v1" || header || encapsulated_key || ciphertext.
+  bytes signature = 4;
+
+  // Fields below change at every hop and are therefore NOT signed.
+  // Number of forwarding hops so far (loop and spread limit, as in Vahdat & Becker 2000).
+  uint32 hop_count = 5;
+  // Spray-and-Wait copy budget carried with this copy (ADR 0009).
+  uint32 copies_left = 6;
+}
+
+// Frame is the only message ever placed in a UDP datagram.
+message Frame {
+  // Protocol version; this file defines version 1. Receivers drop frames of
+  // other versions instead of guessing.
+  uint32 version = 1;
+  // 16-byte node ID of the node that sent this datagram (the current hop,
+  // not necessarily the bundle source).
+  bytes sender = 2;
+
+  oneof body {
+    Beacon beacon = 10;
+    Summary summary = 11;
+    Request request = 12;
+    Bundle bundle = 13;
+    Ack ack = 14;
+  }
+}
+
+// Beacon is broadcast periodically (default every 3 s, with jitter) so
+// neighbours can discover each other without any server (ADR 0004).
+message Beacon {
+  bytes signing_key = 1; // 32-byte Ed25519 public key
+  bytes kem_key = 2;     // 32-byte X25519 public key, used to encrypt to this node
+  uint32 port = 3;       // UDP port this node accepts unicast frames on
+  // 8-byte digest of the set of bundle IDs this node stores. A neighbour that
+  // already saw this digest can skip the summary exchange.
+  bytes store_digest = 4;
+}
+
+// Summary lists the IDs of bundles the sender stores (the "summary vector"
+// of epidemic routing). Large stores are split over several pages.
+message Summary {
+  repeated bytes ids = 1; // 16-byte bundle IDs
+  uint32 page = 2;        // 0-based page number
+  bool more = 3;          // true if further pages follow
+}
+
+// Request asks the receiver to send the listed bundles.
+message Request {
+  repeated bytes ids = 1;
+}
+
+// Ack confirms that a bundle was written to the receiver's store. The sender
+// retransmits until it sees an Ack or gives up (ADR 0003).
+message Ack {
+  bytes bundle_id = 1;
+}

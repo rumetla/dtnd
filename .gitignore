@@ -1,0 +1,6 @@
+/bin/
+/results/
+/dtnd-data/
+coverage.out
+*.test
+# Do NOT ignore testdata/fuzz/: inputs that crashed a fuzzer are regression tests.

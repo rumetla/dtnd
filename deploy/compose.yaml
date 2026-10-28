@@ -1,0 +1,34 @@
+# Three dtnd nodes on one bridge network with fixed addresses.
+#
+#   docker compose -f deploy/compose.yaml up -d
+#   docker compose -f deploy/compose.yaml logs -f
+#
+# Fixed IPs matter: the scenario runner cuts links per peer address, and
+# Docker does not promise to keep an address across disconnect/reconnect
+# unless it is pinned (see docs/adr/0010-testbed-emulation.md).
+name: dtn
+
+x-node: &node
+  image: ${DTND_IMAGE:-dtnd-node:dev}
+  cap_add: [NET_ADMIN] # tc qdisc and iptables inside the node
+  restart: "no"
+
+services:
+  n01:
+    <<: *node
+    hostname: n01
+    networks: { mesh: { ipv4_address: 172.30.0.11 } }
+  n02:
+    <<: *node
+    hostname: n02
+    networks: { mesh: { ipv4_address: 172.30.0.12 } }
+  n03:
+    <<: *node
+    hostname: n03
+    networks: { mesh: { ipv4_address: 172.30.0.13 } }
+
+networks:
+  mesh:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
