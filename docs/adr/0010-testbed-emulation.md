@@ -1,6 +1,6 @@
 # 0010. Docker testbed: silent iptables cuts, pinned IPs, netem
 
-- Status: Accepted (based on the Phase 0 spike)
+- Status: Accepted (Phase 0 spike, confirmed on the author's laptop)
 - Date: 2026-10-28
 
 ## Context
@@ -22,14 +22,17 @@ for Phase 0 was which mechanism cuts a link faithfully and restores it cleanly.
 
 ## Evidence
 
-**Measured** (`make spike`, 10 s phases, 20 probes/s; full table in
+**Measured** (`make spike` on the author's laptop, kernel 6.8.0-146-generic,
+10 s phases, 20 probes/s; both runs in
 [docs/spikes/2026-10-28-linkcut.md](../spikes/2026-10-28-linkcut.md))
 
 | Cut method | Echoes during cut | Send errors seen by sender |
 | --- | --- | --- |
-| iptables OUTPUT DROP on sender | 5 / 200 | 196, "operation not permitted" |
-| iptables INPUT DROP on both receivers | 9 / 200 | 0 |
-| `docker network disconnect` | 17 / 200 | 184, "network is unreachable" |
+| iptables OUTPUT DROP on sender | 16 / 200 | 185, "operation not permitted" |
+| iptables INPUT DROP on both receivers | 7 / 200 | 0 |
+| `docker network disconnect` | 5 / 200 | 196, "network is unreachable" |
+
+The sandbox run gave the same pattern (0 send errors only for INPUT DROP).
 
 The few echoes during cuts are probes from the second before the rule took
 effect (1-second buckets); delivery recovered within the first second after
@@ -44,9 +47,10 @@ every restore.
   docs, which guarantee reapplying a static IP only on container restart and
   suggest reserving addresses with `--ip-range`
   ([docker network connect](https://docs.docker.com/reference/cli/docker/network/connect/)).
-- `tc qdisc add ... netem` failed in the build sandbox ("Specified qdisc kind
-  is unknown"): its kernel lacks `sch_netem`. **netem is unverified until the
-  spike runs on the author's laptop.**
+- netem works on the laptop and is accurate: configured 50% loss and
+  100 ms ± 20 ms delay on one leg gave 52% delivery and a 102.4 ms median RTT.
+  (It failed in the build sandbox, whose kernel lacks `sch_netem`; testbed
+  results must therefore come from the laptop or a stock-kernel VM.)
 
 **Sourced**
 
@@ -82,10 +86,11 @@ every restore.
 
 - The scenario runner (Phase 4) must assign IPs and must never rely on
   Docker keeping them across a disconnect.
-- Before Phase 4 starts, the spike must run on the laptop and show the netem
-  phase working (`modprobe sch_netem` if needed).
+- The scenario runner applies netem on the egress of each node, so a link's
+  loss is the product of both directions: 50% per direction is 75% loss per
+  round trip. Scenario files must state per-direction values.
 
 ## Revisit when
 
-netem does not work on the laptop either (then: run the testbed in a VM with
-a stock kernel), or Phase 4 needs more than about 50 nodes.
+Phase 4 needs more than about 50 nodes, or results from one machine disagree
+with a run on another.

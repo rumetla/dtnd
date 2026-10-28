@@ -32,10 +32,19 @@ Newest first. Bring this to every supervisor meeting: done, blocked, next.
 **Measured** (sandbox): create/verify/open 93/39/40 µs; durable insert
 0.26 ms; 1000-ID summary 0.55 ms; 800-byte payload frame 1071 B.
 
+**Laptop results (same day)**
+
+- Link-cut spike passes every phase including netem (52% delivery, 102.4 ms
+  RTT for 50% loss, 100 ms delay): ADR 0010 confirmed.
+- `make check` failed before running any test: the C toolchain cannot find
+  libc headers (`bits/wordsize.h`), and `-race` requires cgo. Not a code
+  problem. Makefile now runs `vet` without cgo and checks the toolchain
+  before race tests, printing the fix.
+
 **Open**
 
-- Benchmarks with the pure-Go SQLite driver on the laptop (`make bench`).
-- Phase 0 laptop checks still pending: `go.sum`, `make docker`, netem spike.
+- Repair libc6-dev on the laptop, then `make check` and `make bench`
+  (pure-Go SQLite numbers for ADR 0005).
 
 ## Week of 2026-10-26 (Phase 0: foundations)
 
