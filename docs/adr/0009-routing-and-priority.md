@@ -1,7 +1,7 @@
 # 0009. Direct, Epidemic and Spray-and-Wait, plus priority classes
 
-- Status: Proposed (implemented in Phases 2-3, judged by Phase 5 results)
-- Date: 2026-10-28
+- Status: Proposed (Direct and Epidemic implemented in Phase 2; Spray-and-Wait in Phase 3; judged by Phase 5 results)
+- Date: 2026-10-28, updated 2026-11-09
 
 ## Context
 
@@ -25,6 +25,15 @@ DTN traffic does not: a few messages (SOS) matter far more than the rest.
 - The contribution measured in the report is the effect of priority under
   buffer and contact-time pressure.
 
+Implementation (Phase 2, `internal/routing`): a `Router` answers two
+questions, *offer this bundle to this neighbour?* and *after it acknowledged
+it, drop our copy?* Direct offers only to the destination and drops after
+handing over. Epidemic offers to everyone and drops only once the
+destination itself has the bundle. Priority needs no router code: the store
+lists bundles highest priority first, and Summaries follow that order.
+Spray-and-Wait is deferred to Phase 3 because it must rewrite the stored
+copy count (`Bundle.copies_left`) on every hand-over.
+
 ## Evidence
 
 **Sourced**
@@ -45,6 +54,16 @@ DTN traffic does not: a few messages (SOS) matter far more than the rest.
 - The summary-vector exchange is what `Summary`/`Request` frames carry; 64
   IDs fit in one frame (`TestSummaryBudget`), so stores larger than that need
   several pages (`Summary.page`, `Summary.more`).
+
+**Measured** (Phase 2)
+
+- `TestEpidemicRelaysAcrossAHop` / `TestDirectWaitsForTheDestination`: in a
+  line a — b — c, Epidemic delivers a → c through b; Direct does not, and
+  delivers only once a and c are joined.
+- The same bracket in containers: `make scenario` passes with Epidemic, and
+  `ROUTER=direct make scenario` fails the relay phase, as it must.
+- `TestHigherPriorityGoesFirst`: an SOS bundle created after five normal ones
+  arrives first.
 
 **Judgement**
 

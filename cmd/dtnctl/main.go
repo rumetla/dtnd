@@ -25,8 +25,8 @@ commands:
   send -to CARD|self TEXT     send a message (flags: -priority normal|high|sos, -lifetime 24h)
   inbox                       list messages delivered to this node
   store                       show stored bundles waiting to be forwarded
+  peers                       list current neighbours and link counters
   version                     print the version
-  peers                       list current neighbours (Phase 2)
 
 -data-dir must match the daemon's (default "dtnd-data").
 `
@@ -92,7 +92,11 @@ func run(args []string, stdout io.Writer) error {
 		}
 		return printStore(stdout, info)
 	case "peers":
-		return fmt.Errorf("%q is not implemented yet (Phase 2)", cmd)
+		p, err := client().Peers(ctx)
+		if err != nil {
+			return err
+		}
+		return printPeers(stdout, p)
 	default:
 		return errUsage
 	}
@@ -146,6 +150,27 @@ func printStore(w io.Writer, info api.StoreInfo) error {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", short(b.ID), short(b.Destination), b.Priority, b.Expires.Local().Format(time.DateTime), b.Size)
 	}
 	return tw.Flush()
+}
+
+func printPeers(w io.Writer, p api.Peers) error {
+	fmt.Fprintf(w, "router %s, %d neighbours\n", p.Router, len(p.Neighbours))
+	if len(p.Neighbours) > 0 {
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "NODE\tADDRESS\tIN CONTACT\tLAST BEACON\tRTO\tQUEUED")
+		now := time.Now()
+		for _, n := range p.Neighbours {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s ago\t%dms\t%d\n", short(n.NodeID), n.Addr,
+				now.Sub(n.Since).Round(time.Second), now.Sub(n.LastSeen).Round(100*time.Millisecond), n.RTOMs, n.Queued)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+	}
+	st := p.Stats
+	_, err := fmt.Fprintf(w, "bundles: %d sent, %d retransmitted, %d acked, %d given up, %d received; frames: %d sent, %d received, %d invalid\n",
+		st.BundlesSent, st.Retransmissions, st.BundlesAcked, st.BundlesGivenUp, st.BundlesReceived,
+		st.FramesSent, st.FramesReceived, st.FramesInvalid)
+	return err
 }
 
 // short abbreviates a hex ID for tables; full IDs are in the JSON API.

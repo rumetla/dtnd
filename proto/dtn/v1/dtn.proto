@@ -112,11 +112,19 @@ message Summary {
   repeated bytes ids = 1; // 16-byte bundle IDs
   uint32 page = 2;        // 0-based page number
   bool more = 3;          // true if further pages follow
+  // Sender's per-neighbour counter, echoed in the Request that answers this
+  // Summary, so a late or duplicated Request is never matched to the wrong
+  // Summary (internal/cl).
+  uint32 round = 4;
 }
 
-// Request asks the receiver to send the listed bundles.
+// Request answers one Summary: it asks for the listed bundles. IDs that were
+// in that Summary but are not listed here are ones the requester already has
+// or does not want; an empty Request means "nothing needed". The receiver
+// relies on that to stop offering them during this contact.
 message Request {
   repeated bytes ids = 1;
+  uint32 round = 2; // Summary.round being answered
 }
 
 // Ack confirms that a bundle was written to the receiver's store. The sender

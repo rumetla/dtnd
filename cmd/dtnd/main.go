@@ -1,9 +1,9 @@
 // Command dtnd is the disruption-tolerant networking daemon.
 //
-// Phase 1: it loads (or creates) the node identity, opens the bundle store,
-// serves the local API on a Unix socket in the data directory, deletes
-// expired bundles periodically, and shuts down cleanly on SIGINT/SIGTERM.
-// The UDP socket is bound but idle until discovery and forwarding (Phase 2).
+// It loads (or creates) the node identity, opens the bundle store, serves
+// the local API on a Unix socket in the data directory, deletes expired
+// bundles periodically, discovers neighbours by UDP beacons and forwards
+// bundles to them (internal/cl), and shuts down cleanly on SIGINT/SIGTERM.
 package main
 
 import (
@@ -18,13 +18,16 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/rumetla/dtnd/internal/api"
+	"github.com/rumetla/dtnd/internal/cl"
 	"github.com/rumetla/dtnd/internal/identity"
 	"github.com/rumetla/dtnd/internal/node"
+	"github.com/rumetla/dtnd/internal/routing"
 	"github.com/rumetla/dtnd/internal/store"
 	"github.com/rumetla/dtnd/internal/version"
 )
@@ -67,11 +70,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	maxBundles := fs.Int("max-bundles", 10000, "maximum stored bundles (0 = unlimited)")
 	maxBytes := fs.Int64("max-bytes", 64<<20, "maximum stored bundle bytes (0 = unlimited)")
 	expiryEvery := fs.Duration("expiry-interval", 30*time.Second, "how often expired bundles are deleted")
+	routerName := fs.String("router", "epidemic", "forwarding `strategy`: "+strings.Join(routing.Names, " or "))
+	beaconEvery := fs.Duration("beacon-interval", 3*time.Second, "mean time between discovery beacons (ADR 0004)")
+	beaconTo := fs.String("beacon-to", "", "comma-separated `addresses` to send beacons to (default: IPv4 broadcast on the -listen port; \"none\": never beacon, only answer)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *expiryEvery <= 0 {
 		return errors.New("-expiry-interval must be positive")
+	}
+	if *beaconEvery <= 0 {
+		return errors.New("-beacon-interval must be positive")
+	}
+	router, err := routing.Parse(*routerName)
+	if err != nil {
+		return fmt.Errorf("-router: %w", err)
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("unexpected arguments: %q", fs.Args())
@@ -108,28 +121,40 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: api.NewServer(n, logger).Handler(), ReadHeaderTimeout: 5 * time.Second}
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(apiListener) }()
+	defer apiListener.Close()
 
-	conn, err := net.ListenPacket("udp", *listen)
+	conn, err := listenUDP(ctx, *listen)
 	if err != nil {
-		srv.Close()
 		return fmt.Errorf("listen on %s (choose another port with -listen): %w", *listen, err)
 	}
-	defer conn.Close()
+	targets, err := beaconTargets(*beaconTo, conn.LocalAddr())
+	if err != nil {
+		conn.Close()
+		return fmt.Errorf("-beacon-to: %w", err)
+	}
+	eng := cl.New(n, conn, cl.Config{BeaconTo: targets, BeaconInterval: *beaconEvery, Router: router, Logger: logger})
+
+	srv := &http.Server{Handler: api.NewServer(n, eng, logger).Handler(), ReadHeaderTimeout: 5 * time.Second}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve(apiListener) }()
 
 	if _, err := n.ExpireOnce(ctx); err != nil && ctx.Err() == nil {
 		logger.Error("initial expiry sweep failed", "err", err)
 	}
+	runCtx, stopAll := context.WithCancel(ctx)
+	defer stopAll()
 	var wg sync.WaitGroup
-	wg.Go(func() { n.RunExpiry(ctx, *expiryEvery) })
+	wg.Go(func() { n.RunExpiry(runCtx, *expiryEvery) })
+	engErr := make(chan error, 1)
+	wg.Go(func() { engErr <- eng.Run(runCtx) }) // closes conn when it returns
 
 	logger.Info("dtnd started",
 		"version", version.String("dtnd"),
 		"node_id", identity.FormatID(id.NodeID()),
 		"new_identity", created,
 		"listen", conn.LocalAddr().String(),
+		"beacon_to", fmt.Sprint(targets),
+		"router", router.Name(),
 		"api", apiListener.Addr().String(),
 		"data_dir", *dataDir,
 	)
@@ -140,12 +165,59 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		logger.Info("dtnd stopping", "reason", context.Cause(ctx).Error())
 	case err := <-serveErr:
 		runErr = fmt.Errorf("api server: %w", err)
+	case err := <-engErr:
+		runErr = fmt.Errorf("network: %w", err)
 	}
+	stopAll()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	wg.Wait()
 	return runErr
+}
+
+// listenUDP binds the frame socket with SO_BROADCAST set: Linux refuses to
+// send to a broadcast address without it (EACCES, see socket(7)).
+func listenUDP(ctx context.Context, addr string) (net.PacketConn, error) {
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		err := c.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1) //nolint:gosec // fd fits in int
+		})
+		if err != nil {
+			return err
+		}
+		return serr
+	}}
+	return lc.ListenPacket(ctx, "udp", addr)
+}
+
+// beaconTargets parses -beacon-to. Empty means the IPv4 limited broadcast
+// address on the port the node listens on, which reaches every node on the
+// local link without configuration (ADR 0004); "none" disables beacons.
+func beaconTargets(flagValue string, local net.Addr) ([]net.Addr, error) {
+	switch strings.TrimSpace(flagValue) {
+	case "none":
+		return nil, nil
+	case "":
+		port := 0
+		if u, ok := local.(*net.UDPAddr); ok {
+			port = u.Port
+		}
+		return []net.Addr{&net.UDPAddr{IP: net.IPv4bcast, Port: port}}, nil
+	}
+	var out []net.Addr
+	for _, s := range strings.Split(flagValue, ",") {
+		a, err := net.ResolveUDPAddr("udp", strings.TrimSpace(s))
+		if err != nil {
+			return nil, err
+		}
+		if a.Port == 0 {
+			return nil, fmt.Errorf("%q has no port", s)
+		}
+		out = append(out, a)
+	}
+	return out, nil
 }
 
 func newLogger(w io.Writer, format string, level slog.Level) (*slog.Logger, error) {

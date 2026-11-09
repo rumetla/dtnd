@@ -277,3 +277,49 @@ func TestSchemaVersionLiteralMatches(t *testing.T) {
 		t.Fatal("setSchemaVersion and schemaVersion disagree")
 	}
 }
+
+func TestUnknown(t *testing.T) {
+	s, _ := open(t, Limits{})
+	put(t, s, meta("stored", normal, t0))
+	if _, err := s.Deliver(ctx, Message{ID: []byte("delivered"), Source: []byte("src"), Created: t0, Received: t0, Payload: []byte("p")}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Unknown(ctx, [][]byte{[]byte("new-1"), []byte("stored"), []byte("delivered"), []byte("new-2")})
+	if err != nil || fmt.Sprintf("%s", got) != "[new-1 new-2]" {
+		t.Fatalf("Unknown = %s, %v", got, err)
+	}
+	if got, err := s.Unknown(ctx, nil); err != nil || got != nil {
+		t.Fatalf("Unknown(nil) = %s, %v", got, err)
+	}
+}
+
+func TestDigestTracksTheIDSet(t *testing.T) {
+	a, _ := open(t, Limits{})
+	b, _ := open(t, Limits{})
+	digest := func(s *SQLite) []byte {
+		t.Helper()
+		d, err := s.Digest(ctx)
+		if err != nil || len(d) != DigestSize {
+			t.Fatalf("digest %x %v", d, err)
+		}
+		return d
+	}
+	empty := digest(a)
+	// Same set inserted in a different order, with different priorities: same digest.
+	put(t, a, meta("x", normal, t0))
+	put(t, a, meta("y", sos, t0.Add(time.Second)))
+	put(t, b, meta("y", normal, t0))
+	put(t, b, meta("x", high, t0))
+	if !bytes.Equal(digest(a), digest(b)) {
+		t.Fatal("equal ID sets gave different digests")
+	}
+	if bytes.Equal(digest(a), empty) {
+		t.Fatal("digest did not change after inserts")
+	}
+	if err := a.Delete(ctx, []byte("y")); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(digest(a), digest(b)) {
+		t.Fatal("digest did not change after a delete")
+	}
+}

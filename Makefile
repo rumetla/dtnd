@@ -17,10 +17,17 @@ build: ## Build static binaries into bin/
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/ ./cmd/... ./tools/...
 
 # dtnd itself is pure Go, but the race detector needs cgo and therefore a
-# working C compiler with libc headers. This catches a broken toolchain with
-# a clear message instead of a page of gcc errors.
+# working C compiler with libc headers, and a 64-bit Go: there is no race
+# detector for linux/386. This catches both with a clear message instead of
+# a page of gcc errors. (The 2026-10-28 laptop failure was a 386 Go on an
+# x86_64 machine: cgo compiled with -m32 and found no 32-bit libc headers.)
 .PHONY: cc-check
 cc-check:
+	@if [ "$$(go env GOARCH)" = 386 ] && [ "$$(uname -m)" = x86_64 ]; then \
+	  echo "This Go is the 32-bit linux/386 build on an x86_64 machine: no race detector."; \
+	  echo "Install the linux-amd64 archive from https://go.dev/dl/ and put it first on PATH."; \
+	  echo "Without the race detector meanwhile:  make test-norace"; \
+	  exit 1; fi
 	@printf '#include <stdio.h>\n#include <stdint.h>\nint main(void){return 0;}\n' \
 	  | $${CC:-gcc} -x c - -o /dev/null 2>/dev/null || { \
 	  echo "C toolchain cannot compile a hello-world, so -race (which needs cgo) cannot work."; \
@@ -84,6 +91,10 @@ docker-prebuilt: build ## Build the node image from bin/ (fast loop)
 .PHONY: spike
 spike: ## Phase 0 link-cut spike (needs the image)
 	IMAGE=$(IMAGE) test/spike/linkcut.sh
+
+.PHONY: scenario
+scenario: ## Phase 2 relay scenario: r1 -> r2 -> r3 over Docker, with and without loss (needs the image)
+	IMAGE=$(IMAGE) test/scenario/relay.sh
 
 .PHONY: check
 check: vet test proto-check ## What CI runs, minus lint and Docker

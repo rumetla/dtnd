@@ -8,26 +8,19 @@ they carry.
 
 ITU BLG4901E Computer Engineering Design Project, Design 1 (2026-27).
 
-**Status: Phase 1 (single-node core).** A node has a persistent identity,
-creates signed and end-to-end encrypted bundles, stores them durably with
-TTL expiry and priority eviction, and exposes a local API used by `dtnctl`.
-Nodes do not talk to each other yet (Phase 2). See [docs/log.md](docs/log.md).
+**Status: Phase 2 (multi-node).** Nodes find each other by UDP broadcast
+beacons, exchange summary vectors, and forward bundles hop by hop with
+per-bundle acknowledgements, using Direct or Epidemic routing. Bundles are
+signed and end-to-end encrypted, so relays carry what they cannot read.
+See [docs/log.md](docs/log.md).
 
-## First run (do this once)
+## Requirements
 
-The repository was scaffolded in a sandbox that could not reach the Go module
-proxy, so `go.sum` is not committed yet. On your machine:
-
-```sh
-go mod tidy          # downloads dependencies, writes go.sum
-make check           # vet + race tests + generated-code check (needs protoc)
-git add go.sum && git commit -m "Add go.sum"
-```
-
-`go.mod` requires Go 1.26 ([ADR 0002](docs/adr/0002-go-1.26.md)). An older Go
-(1.21+) downloads 1.26 by itself the first time you build.
-
-For `make proto` / `make check`: `sudo apt install protobuf-compiler`.
+- Go 1.26 or newer ([ADR 0002](docs/adr/0002-go-1.26.md)). On x86_64 use the
+  **linux-amd64** archive: the linux-386 build has no race detector, so
+  `make test` refuses it and explains (`make test-norace` still works).
+- For `make proto` / `make proto-check`: `sudo apt install protobuf-compiler`.
+- For the testbed (`make docker-prebuilt`, `make scenario`, `make spike`): Docker.
 
 ## Quickstart
 
@@ -39,10 +32,22 @@ make build                                  # bin/dtnd, bin/dtnctl, bin/linkprob
 ./bin/dtnctl -data-dir /tmp/dtnd send -to dtn1:... "for another node"   # stored for forwarding
 ./bin/dtnctl -data-dir /tmp/dtnd inbox
 ./bin/dtnctl -data-dir /tmp/dtnd store
+./bin/dtnctl -data-dir /tmp/dtnd peers      # neighbours and link counters
 
-make docker                    # node image dtnd-node:dev
-docker compose -f deploy/compose.yaml up -d    # three nodes
-make spike                     # link-cut spike; results/ has the table
+make docker                    # node image dtnd-node:dev (or make docker-prebuilt)
+docker compose -f deploy/compose.yaml up -d    # three nodes, discovering each other
+make scenario                  # r1 -> r2 -> r3 relay, with and without loss
+make spike                     # Phase 0 link-cut spike; results/ has the table
+```
+
+Two daemons on one machine without broadcast: give each its own port and
+point the beacons at the other.
+
+```sh
+./bin/dtnd -data-dir /tmp/a -listen 127.0.0.1:50001 -beacon-to 127.0.0.1:50002 &
+./bin/dtnd -data-dir /tmp/b -listen 127.0.0.1:50002 -beacon-to 127.0.0.1:50001 &
+./bin/dtnctl -data-dir /tmp/a send -to "$(./bin/dtnctl -data-dir /tmp/b whoami | sed -n 's/^contact: //p')" hi
+./bin/dtnctl -data-dir /tmp/b inbox
 ```
 
 ## Layout
@@ -54,6 +59,9 @@ internal/identity/   node keys, node IDs, contact cards
 internal/bundle/     create (HPKE + Ed25519), verify, open
 internal/store/      SQLite bundle store and inbox
 internal/node/       accept/deliver/store logic, expiry sweeper
+internal/cl/         UDP convergence layer: beacons, neighbours, summary/request, ARQ
+internal/routing/    forwarding strategies (Direct, Epidemic)
+internal/netsim/     in-memory lossy network for multi-node tests
 internal/api/        local HTTP API over a Unix socket, and its client
 internal/wire/       frame encode/decode, size budget, IDs
 internal/wire/dtnpb/ generated from proto/ (do not edit; run make proto)
@@ -61,6 +69,7 @@ internal/version/    build version
 proto/dtn/v1/        wire format schema
 deploy/              compose files
 test/spike/          Phase 0 link-cut spike
+test/scenario/       testbed scenarios (Phase 2 relay)
 tools/linkprobe/     probe tool used by the spike
 docs/adr/            architecture decisions, with evidence and counterarguments
 docs/spikes/         spike reports
@@ -73,5 +82,5 @@ arguments against it: [docs/adr/](docs/adr/README.md).
 
 ## Make targets
 
-`make help` lists them: `build`, `test`, `test-cgo`, `bench`, `cover`, `fuzz`, `vet`, `lint`,
-`proto`, `proto-check`, `docker`, `docker-prebuilt`, `spike`, `check`, `clean`.
+`make help` lists them: `build`, `test`, `test-norace`, `test-cgo`, `bench`, `cover`, `fuzz`, `vet`, `lint`,
+`proto`, `proto-check`, `docker`, `docker-prebuilt`, `spike`, `scenario`, `check`, `clean`.

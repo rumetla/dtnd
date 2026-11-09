@@ -2,6 +2,62 @@
 
 Newest first. Bring this to every supervisor meeting: done, blocked, next.
 
+## 2026-11-09 (Phase 2: nodes talk to each other)
+
+**Done**
+
+- `internal/cl`: UDP convergence layer. Broadcast beacons with jitter,
+  neighbour table with timeout, Summary → Request → Bundle/Ack exchange,
+  stop-and-wait transfer with RFC 6298 retransmission timeouts. Counters for
+  every frame kind, for the Phase 4 overhead figures.
+- `internal/routing`: `Router` interface with Direct Delivery and Epidemic
+  (`dtnd -router`).
+- `internal/netsim`: in-memory lossy network with broadcast and per-link
+  cuts, so multi-node tests run in milliseconds without root.
+- `dtnctl peers` and `GET /v1/peers`: neighbours, RTO, link counters.
+- Phase 2 exit criterion met three ways: a — b — c relay in memory
+  (`go test ./internal/cl`), over real UDP with three daemons
+  (`TestRelayOverRealUDP`), and in containers with an iptables cut
+  (`make scenario`).
+
+**Changed from the plan, because of evidence**
+
+- Wire format: `Summary.round` / `Request.round` added (ADR 0007), because
+  without them a late Request could be matched to the wrong Summary.
+- A livelock found by the lossy-link test under the race detector: Summary
+  retries every 2×RTO outran a slow receiver, so every answer arrived stale.
+  Fixed with a batched store lookup and a MaxRTO retry bound (ADR 0003).
+- Spray-and-Wait moved to Phase 3: it has to rewrite stored copy counts,
+  which the other two routers do not (ADR 0009).
+
+**Measured** (laptop)
+
+- Containers, 1 s beacons: SOS r1 → r3 through r2 in 0.9-1.4 s; 20 messages
+  through 30% netem loss on the relay in about 8 s, none lost.
+- In memory, 30% loss each way: 125 bundles, about 1 retransmission each.
+- Broadcast reaches every container on the Docker bridge (ADR 0004's open item).
+- `ROUTER=direct make scenario` fails to relay, as it must: Direct and
+  Epidemic bracket every strategy (ADR 0009).
+
+**Resolved from the last entry**
+
+- The laptop `make check` failure was a 32-bit (linux/386) Go on an x86_64
+  machine, not broken libc headers: there is no race detector for 386, and
+  cgo compiled with `-m32`. With the amd64 Go, `make test` passes with the
+  race detector. `make cc-check` now detects this case.
+
+**Open**
+
+- `make bench` on the laptop (pure-Go SQLite numbers for ADR 0005).
+- golangci-lint is not installed on the laptop; CI runs it.
+- New bundles wait for the neighbour's next beacon (up to one interval)
+  before they are offered. Poking sessions on store writes would cut that.
+
+**Next (Phase 3)**
+
+- Spray-and-Wait, delivery receipts that purge relay copies, per-source SOS
+  quota (stretch), signed control frames (ADR 0003 counterargument 7).
+
 ## 2026-10-28 (Phase 1: single-node core, started ahead of schedule)
 
 **Done**

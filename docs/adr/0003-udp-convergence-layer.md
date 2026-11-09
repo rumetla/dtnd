@@ -1,7 +1,7 @@
 # 0003. UDP convergence layer, 1200-byte frames, per-bundle acks
 
-- Status: Accepted
-- Date: 2026-10-28
+- Status: Accepted (implemented in Phase 2, `internal/cl`)
+- Date: 2026-10-28, updated 2026-11-09 after implementation
 
 ## Context
 
@@ -25,6 +25,17 @@ the transport is. This record replaces it with reasons that hold.
    the sender retransmits with exponential backoff. Phase 2 starts with
    **stop-and-wait** (one unacked bundle per peer at a time).
 4. Default port **49556/udp**, configurable with `-listen`.
+5. (Phase 2) A contact runs Summary → Request → Bundle/Ack, as described in
+   the `internal/cl` package comment. `Summary.round` / `Request.round` pair
+   each Request with the Summary it answers, so lost or late control frames
+   cost one retry and never corrupt the per-neighbour state. IDs a Request
+   leaves out are not offered again during that contact.
+6. (Phase 2) The retransmission timeout follows RFC 6298: SRTT/RTTVAR with
+   α = 1/8, β = 1/4, K = 4, Karn's rule, doubling on timeout. Bounds are
+   50 ms – 3 s with 500 ms initial instead of RFC 6298's 1 s minimum and
+   initial, because the network is local. A bundle gets 6 attempts per round;
+   one that runs out is offered again in a later Summary, so giving up never
+   loses a bundle.
 
 ## Evidence
 
@@ -72,6 +83,26 @@ the transport is. This record replaces it with reasons that hold.
   constant is 60.
 - `TestPortInUse`: a busy port produces an error that names `-listen`.
 
+**Measured in Phase 2** (laptop, x86_64, Go 1.26.10; reproduce with the commands given)
+
+- `TestManyBundlesOverALossyLink` (`go test ./internal/cl`, in-memory network
+  with 30% independent loss in each direction, so 49% of attempts succeed):
+  125 bundles, three Summary pages, all delivered. Typical counters: 1.0
+  retransmission per bundle, 2-3 bundles given up and re-offered.
+- `TestRelayOverRealUDP` (`go test ./cmd/dtnd`): three daemons over real
+  localhost UDP in a line; the message reaches the far end through the middle
+  node in 0.8 s with 200 ms beacons.
+- `make scenario` (three containers, r1 — r2 — r3, iptables cut between r1
+  and r3, 1 s beacons): one SOS bundle in 0.9-1.4 s; then 20 bundles with
+  netem loss 30% on the relay's egress, all delivered in 7.8-8.2 s. Relay
+  counters: 21 bundles forwarded, 3 retransmissions, 0 given up.
+- A design bug found by the tests: with the Summary retry tied to 2×RTO, a
+  receiver slow to answer (60 single-ID store lookups under the race
+  detector) made every answer stale and transfer stopped — a livelock.
+  Fixed by one batched store query per Summary (`store.Unknown`) and a
+  Summary retry bound of MaxRTO. Retries only happen on beacons anyway, so
+  the longer bound costs nothing.
+
 **Judgement**
 
 - Stop-and-wait throughput is one bundle per RTT: at 1 ms LAN RTT that is
@@ -107,6 +138,14 @@ the transport is. This record replaces it with reasons that hold.
    uses 32768-60999 (`/proc/sys/net/ipv4/ip_local_port_range`), so an
    outgoing socket can briefly hold 49556 and make `bind` fail. Mitigation:
    the error names `-listen`; scenario configs set ports explicitly.
+
+7. **Frames are not authenticated.** Only bundles are signed (ADR 0006), so an
+   attacker on the link can forge an Ack or a Request and make a node believe
+   a neighbour holds a bundle it does not. That can cost delivery, never
+   integrity or confidentiality, and only for one contact (per-neighbour state
+   resets when the contact ends). Signing every control frame would cost 64
+   bytes and a signature check per frame; we defer it to Phase 3 and name it
+   as a limitation.
 
 ## Consequences
 

@@ -1,7 +1,7 @@
 # 0004. Discovery by periodic UDP beacons, not mDNS
 
-- Status: Accepted (interval to be tuned in Phase 2)
-- Date: 2026-10-28
+- Status: Accepted (implemented in Phase 2; interval measured in Phase 4)
+- Date: 2026-10-28, updated 2026-11-09 after implementation
 
 ## Context
 
@@ -15,8 +15,17 @@ Each node broadcasts a small `Beacon` frame (keys, unicast port, an 8-byte
 digest of its store) every **3 seconds by default, with ±25% random jitter**,
 on the scenario's broadcast address. A neighbour is "in contact" while its
 beacons keep arriving and is dropped after 3 missed intervals. Everything
-after discovery is unicast. The interval is a flag; Phase 2 measures the
+after discovery is unicast. The interval is a flag; Phase 4 measures the
 trade-off.
+
+Implementation (Phase 2): `-beacon-to` defaults to 255.255.255.255 on the
+listen port, so nodes on one link need no configuration; explicit addresses
+replace broadcast where it is unavailable (tests, client-isolated Wi-Fi). The
+socket sets `SO_BROADCAST`, without which Linux refuses broadcast sends.
+A beacon is accepted only if its sender ID is the hash of the keys it
+carries. A neighbour is dropped after `PeerTimeout` = 4 intervals of
+silence: about three lost beacons, still correct at the +25% jitter extreme
+(3 × 1.25 < 4).
 
 The original plan said 1-2 s. The evidence below moved it to 3 s.
 
@@ -74,8 +83,11 @@ which the two 32-byte public keys are 64. At one beacon per 3 s that is about
 
 ## Consequences
 
-- Phase 2 needs a quick check that broadcast reaches all containers on the
-  Docker bridge (the Phase 0 spike tested unicast only).
+- Broadcast on the Docker bridge **verified** (2026-11-09, `make scenario`):
+  with the default `-beacon-to`, each of three containers found exactly the
+  neighbours its iptables rules allow (1, 2, 1). The scenario starts dtnd only
+  after the cut is in place; a first version did not, and the two cut nodes
+  met during startup and stayed neighbours until the timeout.
 - The store digest lets two nodes skip the summary exchange when neither
   store changed, saving airtime in long contacts.
 

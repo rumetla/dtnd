@@ -6,6 +6,7 @@
 //	POST /v1/send     {"to": card|"self", "text", "priority", "lifetime_s"}
 //	GET  /v1/inbox    delivered messages, newest first
 //	GET  /v1/store    store statistics and the stored bundles
+//	GET  /v1/peers    routing strategy, current neighbours, link counters
 //
 // curl works for debugging:
 //
@@ -26,8 +27,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/rumetla/dtnd/internal/bundle"
+	"github.com/rumetla/dtnd/internal/cl"
 	"github.com/rumetla/dtnd/internal/identity"
 	"github.com/rumetla/dtnd/internal/node"
+	"github.com/rumetla/dtnd/internal/routing"
 	"github.com/rumetla/dtnd/internal/store"
 	"github.com/rumetla/dtnd/internal/wire/dtnpb"
 )
@@ -76,10 +79,31 @@ type (
 		Inbox   int      `json:"inbox"`
 		List    []Bundle `json:"list"`
 	}
+	Neighbour struct {
+		NodeID   string    `json:"node_id"`
+		Addr     string    `json:"addr"`
+		Since    time.Time `json:"since"`
+		LastSeen time.Time `json:"last_seen"`
+		RTOMs    int64     `json:"rto_ms"`
+		Known    int       `json:"known"`  // bundle IDs it has or does not want
+		Queued   int       `json:"queued"` // bundles waiting to be sent to it
+	}
+	Peers struct {
+		Router     string      `json:"router"`
+		Neighbours []Neighbour `json:"neighbours"`
+		Stats      cl.Stats    `json:"stats"`
+	}
 	Error struct {
 		Error string `json:"error"`
 	}
 )
+
+// Links is the convergence layer as the API sees it (*cl.Engine).
+type Links interface {
+	Neighbours() []cl.Neighbour
+	Stats() cl.Stats
+	Router() routing.Router
+}
 
 // ParsePriority maps "normal", "high", "sos" (any case) to a priority.
 func ParsePriority(s string) (dtnpb.Priority, error) {
@@ -109,12 +133,16 @@ func PriorityName(p int32) string {
 
 // Server serves the API for one node.
 type Server struct {
-	node *node.Node
-	log  *slog.Logger
+	node  *node.Node
+	links Links
+	log   *slog.Logger
 }
 
-// NewServer returns a server for n.
-func NewServer(n *node.Node, log *slog.Logger) *Server { return &Server{node: n, log: log} }
+// NewServer returns a server for n. links may be nil, for a node without
+// networking; /v1/peers then reports an error.
+func NewServer(n *node.Node, links Links, log *slog.Logger) *Server {
+	return &Server{node: n, links: links, log: log}
+}
 
 // Handler returns the HTTP routes.
 func (s *Server) Handler() http.Handler {
@@ -123,6 +151,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/send", s.send)
 	mux.HandleFunc("GET /v1/inbox", s.inbox)
 	mux.HandleFunc("GET /v1/store", s.storeInfo)
+	mux.HandleFunc("GET /v1/peers", s.peers)
 	return mux
 }
 
@@ -215,6 +244,21 @@ func (s *Server) storeInfo(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) peers(w http.ResponseWriter, _ *http.Request) {
+	if s.links == nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("networking is not running"))
+		return
+	}
+	out := Peers{Router: s.links.Router().Name(), Stats: s.links.Stats(), Neighbours: []Neighbour{}}
+	for _, n := range s.links.Neighbours() {
+		out.Neighbours = append(out.Neighbours, Neighbour{
+			NodeID: identity.FormatID(n.ID), Addr: n.Addr, Since: n.Since.UTC(), LastSeen: n.LastSeen.UTC(),
+			RTOMs: n.RTO.Milliseconds(), Known: n.Known, Queued: n.Queued,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -319,6 +363,12 @@ func (c *Client) Send(ctx context.Context, req SendRequest) (SendResponse, error
 func (c *Client) Inbox(ctx context.Context) ([]Message, error) {
 	var out []Message
 	return out, c.do(ctx, http.MethodGet, "/v1/inbox", nil, &out)
+}
+
+// Peers returns the current neighbours and link counters.
+func (c *Client) Peers(ctx context.Context) (Peers, error) {
+	var out Peers
+	return out, c.do(ctx, http.MethodGet, "/v1/peers", nil, &out)
 }
 
 // Store returns store statistics and contents.

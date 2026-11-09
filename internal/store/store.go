@@ -7,9 +7,11 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -72,7 +74,9 @@ type Store interface {
 	Put(ctx context.Context, m Meta, data []byte, now time.Time) (PutResult, error)
 	Get(ctx context.Context, id []byte) ([]byte, error)
 	Has(ctx context.Context, id []byte) (bool, error)
+	Unknown(ctx context.Context, ids [][]byte) ([][]byte, error)
 	IDs(ctx context.Context) ([][]byte, error)
+	Digest(ctx context.Context) ([]byte, error)
 	Bundles(ctx context.Context) ([]Entry, error)
 	Delete(ctx context.Context, id []byte) error
 	DeleteExpired(ctx context.Context, now time.Time) (int, error)
@@ -261,6 +265,72 @@ func (s *SQLite) Has(ctx context.Context, id []byte) (bool, error) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+// Unknown returns the IDs in ids that are neither stored nor already
+// delivered here, in their original order. A node never asks a neighbour
+// for a bundle it knows, so a delivered bundle is not pulled in again by
+// every relay that still carries a copy. One query answers a whole Summary.
+func (s *SQLite) Unknown(ctx context.Context, ids [][]byte) ([][]byte, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	in := "?" + strings.Repeat(",?", len(ids)-1)
+	args := make([]any, 0, 2*len(ids))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	args = append(args, args...)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM bundles WHERE id IN (`+in+`) UNION SELECT id FROM inbox WHERE id IN (`+in+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	known := map[string]bool{}
+	for rows.Next() {
+		var id []byte
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		known[string(id)] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var out [][]byte
+	for _, id := range ids {
+		if !known[string(id)] {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// DigestSize is the length of Digest's result (Beacon.store_digest).
+const DigestSize = 8
+
+// Digest returns an 8-byte digest of the set of stored bundle IDs: the first
+// bytes of SHA-256 over the IDs in ascending order. Equal sets give equal
+// digests, so a neighbour can tell the store changed without a summary.
+func (s *SQLite) Digest(ctx context.Context) ([]byte, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM bundles ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	h := sha256.New()
+	for rows.Next() {
+		var id []byte
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		h.Write(id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil)[:DigestSize], nil
 }
 
 // IDs lists stored bundle IDs in offer order: highest priority first, then

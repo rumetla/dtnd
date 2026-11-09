@@ -1,7 +1,7 @@
 # 0007. Protocol Buffers wire format, signed header carried as bytes
 
 - Status: Accepted
-- Date: 2026-10-28
+- Date: 2026-10-28, updated 2026-11-09
 
 ## Context
 
@@ -74,6 +74,12 @@ includes a sequence number
    generates headers on purpose (2^64 work). Response: a colliding ID only
    lets the attacker shadow their own bundle; the signature still binds each
    bundle to its source.
+
+## Changes since acceptance
+
+- 2026-11-09 (Phase 2): added `Summary.round` (field 4) and `Request.round`
+  (field 2) so a Request names the Summary it answers (ADR 0003). New fields,
+  no renumbering: a Phase 1 parser skips them, as the evolution rules intend.
 
 ## Revisit when
 

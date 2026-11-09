@@ -43,9 +43,11 @@ type daemon struct {
 	client *api.Client
 }
 
-func startDaemon(t *testing.T, dir string) *daemon {
+// startDaemon runs dtnd on dir; extra flags override the defaults (a random
+// localhost port, default beacons).
+func startDaemon(t *testing.T, dir string, extra ...string) *daemon {
 	t.Helper()
-	args, _ := json.Marshal([]string{"-listen", "127.0.0.1:0", "-data-dir", dir, "-log-format", "text"})
+	args, _ := json.Marshal(append([]string{"-listen", "127.0.0.1:0", "-data-dir", dir, "-log-format", "text"}, extra...))
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), "DTND_TEST_ARGS="+string(args))
 	logs, err := os.Create(filepath.Join(dir, fmt.Sprintf("daemon-%d.log", time.Now().UnixNano())))
