@@ -1,6 +1,40 @@
+# Build and test output
 /bin/
 /results/
-/dtnd-data/
 coverage.out
+coverage.html
 *.test
+*.prof
 # Do NOT ignore testdata/fuzz/: inputs that crashed a fuzzer are regression tests.
+
+# Node data: a data directory holds the node's PRIVATE KEY. Never commit one,
+# wherever it was created (dtnd -data-dir defaults to ./dtnd-data).
+/dtnd-data/
+identity.key
+.tmp-identity.key-*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sock
+daemon-*.log
+
+# Local Go workspace (go work init); module users should not inherit it
+go.work
+go.work.sum
+
+# Patches and archives passed around outside git
+*.patch
+*.tar.gz
+
+# Personal settings and secrets
+.env
+.env.*
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
