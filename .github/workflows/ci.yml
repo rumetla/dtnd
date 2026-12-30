@@ -60,7 +60,7 @@ jobs:
         run: PHASE_S=5 IMAGE=dtnd-node:ci OUT=results/spike test/spike/linkcut.sh
       - name: Relay scenario r1 -> r2 -> r3 (Phase 2 exit criterion)
         run: IMAGE=dtnd-node:ci OUT=results/relay test/scenario/relay.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: testbed-results
