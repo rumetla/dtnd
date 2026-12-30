@@ -6,7 +6,7 @@ tool google.golang.org/protobuf/cmd/protoc-gen-go
 
 require (
 	github.com/mattn/go-sqlite3 v1.14.19
-	google.golang.org/protobuf v1.32.0
+	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.60.1
 )
 
