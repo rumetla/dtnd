@@ -41,7 +41,7 @@ func New(seed uint64) *Network {
 	return &Network{
 		ends: map[netip.AddrPort]*Conn{},
 		cut:  map[[2]netip.Addr]bool{},
-		rng:  rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		rng:  rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)), //nolint:gosec // seeded on purpose: reproducible loss
 	}
 }
 

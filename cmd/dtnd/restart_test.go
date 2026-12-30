@@ -48,9 +48,9 @@ type daemon struct {
 func startDaemon(t *testing.T, dir string, extra ...string) *daemon {
 	t.Helper()
 	args, _ := json.Marshal(append([]string{"-listen", "127.0.0.1:0", "-data-dir", dir, "-log-format", "text"}, extra...))
-	cmd := exec.Command(os.Args[0])
+	cmd := exec.Command(os.Args[0]) //nolint:gosec // re-runs this test binary, see TestMain
 	cmd.Env = append(os.Environ(), "DTND_TEST_ARGS="+string(args))
-	logs, err := os.Create(filepath.Join(dir, fmt.Sprintf("daemon-%d.log", time.Now().UnixNano())))
+	logs, err := os.Create(filepath.Join(dir, fmt.Sprintf("daemon-%d.log", time.Now().UnixNano()))) //nolint:gosec // the test's own temp dir
 	if err != nil {
 		t.Fatal(err)
 	}

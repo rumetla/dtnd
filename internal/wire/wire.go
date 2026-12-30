@@ -75,7 +75,7 @@ func Decode(b []byte) (*dtnpb.Frame, error) {
 	}
 	f := &dtnpb.Frame{}
 	if err := proto.Unmarshal(b, f); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrMalformed, err)
+		return nil, fmt.Errorf("%w: %w", ErrMalformed, err)
 	}
 	if f.GetVersion() != ProtocolVersion {
 		return nil, fmt.Errorf("%w: got %d, want %d", ErrBadVersion, f.GetVersion(), ProtocolVersion)

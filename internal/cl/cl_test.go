@@ -130,9 +130,12 @@ func TestDeliversToNeighbour(t *testing.T) {
 			}
 			// The destination has it, so no router keeps carrying it.
 			eventually(t, time.Second, "a drops its copy", func() bool { return !stored(t, a, id) })
-			if len(a.eng.Neighbours()) != 1 || len(b.eng.Neighbours()) != 1 {
-				t.Fatalf("neighbours: a=%v b=%v", a.eng.Neighbours(), b.eng.Neighbours())
-			}
+			// Delivery can beat mutual discovery: b answers a's Summary before
+			// a's own beacon reaches it, since a's first beacon may predate b's
+			// socket. Discovery must still complete within a few intervals.
+			eventually(t, time.Second, "both list each other", func() bool {
+				return len(a.eng.Neighbours()) == 1 && len(b.eng.Neighbours()) == 1
+			})
 		})
 	}
 }

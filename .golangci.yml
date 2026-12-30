@@ -9,6 +9,13 @@ linters:
     - gosec     # security footguns; we handle keys and untrusted input
     - misspell
     - unconvert
+  settings:
+    gosec:
+      excludes:
+        # G104 (unhandled errors) duplicates errcheck but ignores the
+        # std-error-handling preset below, so it flags every deferred Close.
+        # errcheck stays the single check for unchecked errors.
+        - G104
   exclusions:
     presets:
       - std-error-handling # e.g. unchecked Close in defer

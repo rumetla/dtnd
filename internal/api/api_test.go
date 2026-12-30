@@ -49,7 +49,7 @@ func serve(t *testing.T) (*Client, *node.Node, string) {
 		t.Fatal(err)
 	}
 	srv := &http.Server{Handler: NewServer(n, nil, quiet).Handler(), ReadHeaderTimeout: time.Second}
-	go srv.Serve(l)
+	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(func() { srv.Close() })
 	return NewClient(sock), n, sock
 }

@@ -221,11 +221,11 @@ func Open(dst *identity.Identity, b *dtnpb.Bundle, v *Verified) ([]byte, error) 
 	kdf, aead := suite()
 	r, err := hpke.NewRecipient(b.GetEncapsulatedKey(), sk, kdf, aead, []byte(domain))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDecrypt, err)
+		return nil, fmt.Errorf("%w: %w", ErrDecrypt, err)
 	}
 	pt, err := r.Open(b.GetHeader(), b.GetCiphertext())
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDecrypt, err)
+		return nil, fmt.Errorf("%w: %w", ErrDecrypt, err)
 	}
 	return pt, nil
 }

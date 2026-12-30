@@ -35,7 +35,7 @@ func TestLoadRefusesReadableKey(t *testing.T) {
 	if _, _, err := LoadOrCreate(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(dir, KeyFile), 0o644); err != nil {
+	if err := os.Chmod(filepath.Join(dir, KeyFile), 0o644); err != nil { //nolint:gosec // deliberately too open: the test checks it is refused
 		t.Fatal(err)
 	}
 	if _, _, err := LoadOrCreate(dir); err == nil || !strings.Contains(err.Error(), "chmod 600") {

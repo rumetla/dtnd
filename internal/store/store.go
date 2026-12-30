@@ -282,7 +282,7 @@ func (s *SQLite) Unknown(ctx context.Context, ids [][]byte) ([][]byte, error) {
 	}
 	args = append(args, args...)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM bundles WHERE id IN (`+in+`) UNION SELECT id FROM inbox WHERE id IN (`+in+`)`, args...)
+		`SELECT id FROM bundles WHERE id IN (`+in+`) UNION SELECT id FROM inbox WHERE id IN (`+in+`)`, args...) //nolint:gosec // only "?" placeholders are joined; values are bound
 	if err != nil {
 		return nil, err
 	}

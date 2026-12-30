@@ -166,7 +166,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case err := <-serveErr:
 		runErr = fmt.Errorf("api server: %w", err)
 	case err := <-engErr:
-		runErr = fmt.Errorf("network: %w", err)
+		// Run returns nil only once the context is done, and then this case
+		// races the one above: a nil here is a normal shutdown, not a failure.
+		if err != nil {
+			runErr = fmt.Errorf("network: %w", err)
+		} else if ctx.Err() == nil {
+			runErr = errors.New("network stopped unexpectedly")
+		} else {
+			logger.Info("dtnd stopping", "reason", context.Cause(ctx).Error())
+		}
 	}
 	stopAll()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
