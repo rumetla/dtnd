@@ -5,7 +5,7 @@ go 1.26.0
 tool google.golang.org/protobuf/cmd/protoc-gen-go
 
 require (
-	github.com/mattn/go-sqlite3 v1.14.19
+	github.com/mattn/go-sqlite3 v1.14.55
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.64.0
 )
