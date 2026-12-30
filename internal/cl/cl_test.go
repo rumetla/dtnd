@@ -46,7 +46,8 @@ func logger(t *testing.T) *slog.Logger {
 }
 
 // start runs a node with a fresh identity and store on the network at host.
-func start(t *testing.T, nw *netsim.Network, host string, cfg Config) *testNode {
+// The node's copy budget comes from cfg.Router; opts can change the rest.
+func start(t *testing.T, nw *netsim.Network, host string, cfg Config, opts ...func(*node.Options)) *testNode {
 	t.Helper()
 	id, err := identity.Generate(nil)
 	if err != nil {
@@ -57,7 +58,14 @@ func start(t *testing.T, nw *netsim.Network, host string, cfg Config) *testNode 
 		t.Fatal(err)
 	}
 	log := logger(t).With("node", host)
-	n := node.New(id, st, node.Options{Logger: log})
+	o := node.Options{Logger: log}
+	if cfg.Router != nil {
+		o.InitialCopies = cfg.Router.InitialCopies()
+	}
+	for _, f := range opts {
+		f(&o)
+	}
+	n := node.New(id, st, o)
 	conn, err := nw.Listen(fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
 		t.Fatal(err)
@@ -273,5 +281,126 @@ func TestIgnoresForgedBeacons(t *testing.T) {
 	eventually(t, 2*time.Second, "both counted invalid", func() bool { return a.eng.Stats().FramesInvalid == 2 })
 	if len(a.eng.Neighbours()) != 0 {
 		t.Fatal("forged beacon created a neighbour")
+	}
+}
+
+func withReceipts(o *node.Options) { o.Receipts = true }
+
+// TestNewBundleOfferedAtOnce: with contact established, a new bundle goes
+// out within milliseconds, not at the neighbour's next beacon (up to 1.25 s
+// here).
+func TestNewBundleOfferedAtOnce(t *testing.T) {
+	nw := netsim.New(7)
+	slow := fastConfig(routing.Epidemic{})
+	slow.BeaconInterval = time.Second
+	a := start(t, nw, "10.0.0.1", slow)
+	b := start(t, nw, "10.0.0.2", slow)
+	eventually(t, 5*time.Second, "contact", func() bool {
+		return len(a.eng.Neighbours()) == 1 && len(b.eng.Neighbours()) == 1
+	})
+	time.Sleep(100 * time.Millisecond) // let the first exchange settle
+	start := time.Now()
+	send(t, a, b, "now", dtnpb.Priority_PRIORITY_SOS)
+	eventually(t, 2*time.Second, "delivery", func() bool { return len(inbox(t, b)) == 1 })
+	if took := time.Since(start); took > 400*time.Millisecond {
+		t.Fatalf("delivery took %v: waited for a beacon", took)
+	}
+}
+
+// holders counts the nodes storing id and the copy budget they hold.
+func holders(t *testing.T, id []byte, ns ...*testNode) (nodes int, copies uint32) {
+	t.Helper()
+	for _, n := range ns {
+		if e, err := n.Store().Entry(context.Background(), id); err == nil {
+			nodes++
+			copies += e.Copies
+		}
+	}
+	return nodes, copies
+}
+
+// TestSprayAndWaitBoundsCopies: seven nodes all in range of each other, the
+// destination absent. With L = 4, exactly four nodes end up carrying the
+// bundle, holding four copies between them, and spraying stops there.
+func TestSprayAndWaitBoundsCopies(t *testing.T) {
+	nw := netsim.New(8)
+	r := routing.SprayAndWait{L: 4}
+	var ns []*testNode
+	for i := 1; i <= 7; i++ {
+		ns = append(ns, start(t, nw, fmt.Sprintf("10.0.0.%d", i), fastConfig(r)))
+	}
+	absent, _ := identity.Generate(nil)
+	res, err := ns[0].Send(context.Background(), absent.Contact(), []byte("for someone far away"), dtnpb.Priority_PRIORITY_NORMAL, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 10*time.Second, "four carriers", func() bool { n, c := holders(t, res.ID, ns...); return n == 4 && c == 4 })
+	time.Sleep(500 * time.Millisecond) // ten beacon intervals: nothing more may spread
+	if n, c := holders(t, res.ID, ns...); n != 4 || c != 4 {
+		t.Fatalf("after waiting: %d carriers holding %d copies, want 4 and 4", n, c)
+	}
+}
+
+func TestSprayAndWaitRelaysAcrossAHop(t *testing.T) {
+	_, a, b, c := line(t, routing.SprayAndWait{L: 4})
+	id := send(t, a, c, "spray", dtnpb.Priority_PRIORITY_NORMAL)
+	eventually(t, 5*time.Second, "c receives via b", func() bool { return len(inbox(t, c)) == 1 })
+	// a sprayed half to b and keeps 2; b gave its copy to the destination.
+	eventually(t, time.Second, "b drops its copy", func() bool { return !stored(t, b, id) })
+	if e, err := a.Store().Entry(context.Background(), id); err != nil || e.Copies != 2 {
+		t.Fatalf("a's budget %+v %v, want 2", e, err)
+	}
+}
+
+// TestReceiptsStopTheBundleTravelling: a — b — c with Epidemic.
+//   - Without receipts, a keeps carrying the bundle after c has it, and once
+//     the a—b contact breaks and returns, b (which dropped its copy on
+//     delivery) pulls the bundle from a all over again.
+//   - With receipts, c's receipt comes back in its Ack to b, and b passes it
+//     straight back to a, which gave it the bundle: a stops carrying it
+//     during the same contact. After a reconnect, nothing travels again.
+func TestReceiptsStopTheBundleTravelling(t *testing.T) {
+	for _, receipts := range []bool{false, true} {
+		t.Run(fmt.Sprintf("receipts=%v", receipts), func(t *testing.T) {
+			nw := netsim.New(9)
+			nw.Cut("10.0.0.1", "10.0.0.3")
+			var opts []func(*node.Options)
+			if receipts {
+				opts = append(opts, withReceipts)
+			}
+			cfg := fastConfig(routing.Epidemic{})
+			a := start(t, nw, "10.0.0.1", cfg, opts...)
+			b := start(t, nw, "10.0.0.2", cfg, opts...)
+			c := start(t, nw, "10.0.0.3", cfg, opts...)
+			id := send(t, a, c, "once is enough", dtnpb.Priority_PRIORITY_NORMAL)
+			eventually(t, 5*time.Second, "c receives", func() bool { return len(inbox(t, c)) == 1 })
+			eventually(t, time.Second, "b drops its copy", func() bool { return !stored(t, b, id) })
+			if receipts {
+				// Same contact, no reconnect: the receipt retraces c -> b -> a.
+				eventually(t, time.Second, "a purges its copy", func() bool { return !stored(t, a, id) })
+			}
+
+			nw.Cut("10.0.0.1", "10.0.0.2")
+			eventually(t, 2*time.Second, "a—b contact lost", func() bool { return len(a.eng.Neighbours()) == 0 })
+			nw.Heal("10.0.0.1", "10.0.0.2")
+			eventually(t, 5*time.Second, "a—b contact back", func() bool { return len(a.eng.Neighbours()) == 1 })
+
+			if !receipts {
+				eventually(t, 5*time.Second, "b pulls it again", func() bool { return stored(t, b, id) })
+				if !stored(t, a, id) {
+					t.Fatal("a dropped its copy without a receipt")
+				}
+				return
+			}
+			if stored(t, a, id) || stored(t, b, id) {
+				t.Fatal("a copy survived the reconnect")
+			}
+			if a.eng.Stats().BundlesPurged != 1 || b.eng.Stats().ReceiptsSent == 0 {
+				t.Fatalf("a: %+v; b: %+v", a.eng.Stats(), b.eng.Stats())
+			}
+			if r, _ := a.Receipt(context.Background(), id); r == nil {
+				t.Fatal("a did not keep the receipt to pass on")
+			}
+		})
 	}
 }

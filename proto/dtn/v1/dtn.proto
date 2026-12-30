@@ -92,6 +92,7 @@ message Frame {
     Request request = 12;
     Bundle bundle = 13;
     Ack ack = 14;
+    Receipts receipts = 15;
   }
 }
 
@@ -131,4 +132,26 @@ message Request {
 // retransmits until it sees an Ack or gives up (ADR 0003).
 message Ack {
   bytes bundle_id = 1;
+  // Set when the receiver is the bundle's destination and issues delivery
+  // receipts: the last relay learns at once that it may stop carrying it.
+  Receipt receipt = 2;
+}
+
+// Receipt proves that a bundle reached its destination (ADR 0011). Relays
+// that carry the bundle delete it when they see a valid receipt and refuse
+// it afterwards. Only the destination can produce one: a relay accepts it
+// only if NodeID(signing_key, kem_key) equals the destination ID in the
+// header of the bundle it holds, and the signature verifies.
+message Receipt {
+  bytes bundle_id = 1;   // 16-byte ID of the delivered bundle
+  bytes signing_key = 2; // destination's 32-byte Ed25519 public key
+  bytes kem_key = 3;     // destination's 32-byte X25519 public key (needed for its node ID)
+  // 64-byte Ed25519 signature over "dtnd/receipt/v1" || bundle_id.
+  bytes signature = 4;
+}
+
+// Receipts answers a Summary that offered bundles the receiver holds
+// receipts for, so the offering node can stop carrying them.
+message Receipts {
+  repeated Receipt receipts = 1;
 }

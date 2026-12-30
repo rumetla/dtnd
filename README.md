@@ -8,11 +8,13 @@ they carry.
 
 ITU BLG4901E Computer Engineering Design Project, Design 1 (2026-27).
 
-**Status: Phase 2 (multi-node).** Nodes find each other by UDP broadcast
-beacons, exchange summary vectors, and forward bundles hop by hop with
-per-bundle acknowledgements, using Direct or Epidemic routing. Bundles are
-signed and end-to-end encrypted, so relays carry what they cannot read.
-See [docs/log.md](docs/log.md).
+**Status: Phase 3 (routing and receipts).** Nodes find each other by UDP
+broadcast beacons, exchange summary vectors, and forward bundles hop by hop
+with per-bundle acknowledgements. Routing is Direct, Epidemic or
+Spray-and-Wait (`-router`, `-copies`), with priority classes. Bundles are
+signed and end-to-end encrypted, so relays carry what they cannot read, and
+the destination's signed delivery receipts make relays stop carrying what
+has arrived (`-receipts`). See [docs/log.md](docs/log.md).
 
 ## Requirements
 
@@ -31,12 +33,13 @@ make build                                  # bin/dtnd, bin/dtnctl, bin/linkprob
 ./bin/dtnctl -data-dir /tmp/dtnd send -to self -priority sos "hello"
 ./bin/dtnctl -data-dir /tmp/dtnd send -to dtn1:... "for another node"   # stored for forwarding
 ./bin/dtnctl -data-dir /tmp/dtnd inbox
-./bin/dtnctl -data-dir /tmp/dtnd store
+./bin/dtnctl -data-dir /tmp/dtnd store      # stored bundles, copy budgets, receipts
 ./bin/dtnctl -data-dir /tmp/dtnd peers      # neighbours and link counters
 
 make docker                    # node image dtnd-node:dev (or make docker-prebuilt)
 docker compose -f deploy/compose.yaml up -d    # three nodes, discovering each other
 make scenario                  # r1 -> r2 -> r3 relay, with and without loss
+ROUTER=spray-and-wait make scenario         # same, another router
 make spike                     # Phase 0 link-cut spike; results/ has the table
 ```
 
@@ -56,11 +59,11 @@ point the beacons at the other.
 cmd/dtnd/            daemon
 cmd/dtnctl/          CLI client
 internal/identity/   node keys, node IDs, contact cards
-internal/bundle/     create (HPKE + Ed25519), verify, open
+internal/bundle/     create (HPKE + Ed25519), verify, open; delivery receipts
 internal/store/      SQLite bundle store and inbox
 internal/node/       accept/deliver/store logic, expiry sweeper
 internal/cl/         UDP convergence layer: beacons, neighbours, summary/request, ARQ
-internal/routing/    forwarding strategies (Direct, Epidemic)
+internal/routing/    forwarding strategies (Direct, Epidemic, Spray-and-Wait)
 internal/netsim/     in-memory lossy network for multi-node tests
 internal/api/        local HTTP API over a Unix socket, and its client
 internal/wire/       frame encode/decode, size budget, IDs

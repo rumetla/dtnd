@@ -72,12 +72,14 @@ type (
 		Created     time.Time `json:"created"`
 		Expires     time.Time `json:"expires"`
 		Size        int       `json:"size"`
+		Copies      uint32    `json:"copies"` // Spray-and-Wait budget; 0 if not counted
 	}
 	StoreInfo struct {
-		Bundles int      `json:"bundles"`
-		Bytes   int64    `json:"bytes"`
-		Inbox   int      `json:"inbox"`
-		List    []Bundle `json:"list"`
+		Bundles  int      `json:"bundles"`
+		Bytes    int64    `json:"bytes"`
+		Inbox    int      `json:"inbox"`
+		Receipts int      `json:"receipts"` // delivery receipts on file
+		List     []Bundle `json:"list"`
 	}
 	Neighbour struct {
 		NodeID   string    `json:"node_id"`
@@ -236,11 +238,11 @@ func (s *Server) storeInfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	info := StoreInfo{Bundles: st.Bundles, Bytes: st.Bytes, Inbox: st.Inbox, List: make([]Bundle, 0, len(list))}
+	info := StoreInfo{Bundles: st.Bundles, Bytes: st.Bytes, Inbox: st.Inbox, Receipts: st.Receipts, List: make([]Bundle, 0, len(list))}
 	for _, e := range list {
 		info.List = append(info.List, Bundle{
 			ID: identity.FormatID(e.ID), Destination: identity.FormatID(e.Destination), Priority: PriorityName(e.Priority),
-			Created: e.Created.UTC(), Expires: e.Expires.UTC(), Size: e.Size,
+			Created: e.Created.UTC(), Expires: e.Expires.UTC(), Size: e.Size, Copies: e.Copies,
 		})
 	}
 	writeJSON(w, http.StatusOK, info)

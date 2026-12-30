@@ -83,7 +83,7 @@ func TestSummaryBudget(t *testing.T) {
 		}
 		return &dtnpb.Frame{
 			Sender: fill(IDSize, 0xCC),
-			Body:   &dtnpb.Frame_Summary{Summary: &dtnpb.Summary{Ids: ids, Page: math.MaxUint32, More: true}},
+			Body:   &dtnpb.Frame_Summary{Summary: &dtnpb.Summary{Ids: ids, Page: math.MaxUint32, More: true, Round: math.MaxUint32}},
 		}
 	}
 	if _, err := Encode(summary(MaxIDsPerSummaryFrame)); err != nil {
@@ -231,4 +231,37 @@ func FuzzDecode(f *testing.F) {
 			t.Fatalf("decoded frame failed to re-encode: %v", err)
 		}
 	})
+}
+
+func TestReceiptsBudget(t *testing.T) {
+	receipt := func(i int) *dtnpb.Receipt {
+		return &dtnpb.Receipt{
+			BundleId: BundleID([]byte(strconv.Itoa(i))), SigningKey: fill(PublicKeySize, 0xAA),
+			KemKey: fill(PublicKeySize, 0xBB), Signature: fill(SignatureSize, 0xDD),
+		}
+	}
+	frame := func(n int) *dtnpb.Frame {
+		rs := make([]*dtnpb.Receipt, n)
+		for i := range rs {
+			rs[i] = receipt(i)
+		}
+		return &dtnpb.Frame{Sender: fill(IDSize, 0xCC), Body: &dtnpb.Frame_Receipts{Receipts: &dtnpb.Receipts{Receipts: rs}}}
+	}
+	if _, err := Encode(frame(MaxReceiptsPerFrame)); err != nil {
+		t.Fatalf("%d receipts do not fit in one frame: %v", MaxReceiptsPerFrame, err)
+	}
+	n := MaxReceiptsPerFrame
+	for {
+		if _, err := Encode(frame(n + 1)); err != nil {
+			break
+		}
+		n++
+	}
+	// An Ack carrying a receipt must fit too.
+	ack := &dtnpb.Frame{Sender: fill(IDSize, 0xCC), Body: &dtnpb.Frame_Ack{Ack: &dtnpb.Ack{BundleId: fill(IDSize, 1), Receipt: receipt(0)}}}
+	b, err := Encode(ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("exact capacity %d receipts per frame (budget %d); ack with receipt %d B", n, MaxReceiptsPerFrame, len(b))
 }

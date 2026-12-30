@@ -73,6 +73,9 @@ func TestBadFlags(t *testing.T) {
 		"unknown flag":       {"-nope"},
 		"stray argument":     {"extra"},
 		"bad log level":      {"-log-level", "loud"},
+		"unknown router":     {"-router", "prophet"},
+		"one spray copy":     {"-router", "spray-and-wait", "-copies", "1"},
+		"huge copy budget":   {"-router", "spray-and-wait", "-copies", "100000"},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {

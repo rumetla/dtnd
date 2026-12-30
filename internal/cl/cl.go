@@ -4,8 +4,9 @@
 // One contact, as seen from node A towards neighbour B:
 //
 //  1. Both nodes broadcast a Beacon every interval (default 3 s, ±25%
-//     jitter). A's first Beacon from B starts a session with B; B is dropped
-//     when its beacons stop for PeerTimeout.
+//     jitter). A's first Beacon from B starts a session with B (so does a
+//     Summary or bundle from B, see touch); B is dropped when its beacons
+//     stop for PeerTimeout.
 //  2. A sends B a Summary of up to 60 bundle IDs that the Router allows A to
 //     offer B and that B is not yet known to have, highest priority first.
 //  3. B answers with a Request for the IDs it neither stores nor has
@@ -17,8 +18,20 @@
 //     backoff. The retransmission timeout follows RFC 6298 (SRTT/RTTVAR,
 //     Karn's rule). A bundle that exhausts its attempts stays unknown to B
 //     and is offered again in a later Summary.
-//  5. Repeat from 2 until nothing is left to offer; a new Beacon from B
-//     restarts the cycle, so bundles A receives later reach B too.
+//  5. Repeat from 2 until nothing is left to offer. A new Beacon from B, or
+//     a bundle newly stored at A, restarts the cycle.
+//
+// Copy budgets (Spray-and-Wait, ADR 0009): before a bundle is sent, the
+// Router's hand-over is applied to the stored budget in one store
+// transaction, so two sessions cannot both spend the same copies; a transfer
+// that fails gives them back.
+//
+// Delivery receipts (ADR 0011) travel three ways: in the Ack from a bundle's
+// destination (or any node holding its receipt); in a Receipts frame
+// answering a Summary that offers a bundle the answering node holds a
+// receipt for; and back to the neighbour that handed us the bundle, as soon
+// as we purge it, so receipts retrace the delivery path within one contact.
+// A receipt is applied only after it checks out against the bundle's header.
 //
 // Frames are not authenticated (bundles are: ADR 0006), so a forged Ack can
 // make a node believe a neighbour holds a bundle it does not. That costs
@@ -118,11 +131,14 @@ type Stats struct {
 	BundlesAcked    uint64 `json:"bundles_acked"`    // forwarded successfully
 	BundlesGivenUp  uint64 `json:"bundles_given_up"` // attempts exhausted
 	BundlesReceived uint64 `json:"bundles_received"` // accepted from neighbours
+	ReceiptsSent    uint64 `json:"receipts_sent"`    // in Acks and Receipts frames
+	BundlesPurged   uint64 `json:"bundles_purged"`   // deleted because of a receipt
 }
 
 type counters struct {
 	framesSent, framesReceived, framesInvalid, beaconsSent, summariesSent,
-	bundlesSent, retransmissions, bundlesAcked, bundlesGivenUp, bundlesReceived atomic.Uint64
+	bundlesSent, retransmissions, bundlesAcked, bundlesGivenUp, bundlesReceived,
+	receiptsSent, bundlesPurged atomic.Uint64
 }
 
 // Neighbour describes a node currently in contact.
@@ -167,12 +183,18 @@ type peer struct {
 	round     uint32          // round of the latest Summary sent
 	offered   []store.Entry   // IDs in the outstanding Summary; nil if none
 	offeredAt time.Time
-	queue     []store.Entry // requested, not yet sent
+	queue     []store.Entry   // requested, not yet sent
+	gave      map[string]bool // bundles it handed us this contact: where receipts go back to
 
 	srtt, rttvar, rto time.Duration
 
 	wake chan struct{} // capacity 1; never closed
-	acks chan string   // bundle IDs acked by this peer; never closed
+	acks chan ack      // acks from this peer; never closed
+}
+
+type ack struct {
+	id      string
+	receipt *dtnpb.Receipt // set when the peer had a delivery receipt
 }
 
 // New returns an engine for n that sends and receives on conn. Run takes
@@ -184,10 +206,22 @@ func New(n *node.Node, conn net.PacketConn, cfg Config) *Engine {
 			cfg.Port = u.Port
 		}
 	}
-	return &Engine{
+	e := &Engine{
 		node: n, conn: conn, cfg: cfg, log: cfg.Logger,
 		self: n.Identity().NodeID(), now: time.Now,
 		peers: map[string]*peer{},
+	}
+	n.OnStored(e.pokeAll)
+	return e
+}
+
+// pokeAll wakes every session, so a newly stored bundle is offered at once
+// instead of at the neighbour's next beacon.
+func (e *Engine) pokeAll() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, p := range e.peers {
+		poke(p.wake)
 	}
 }
 
@@ -199,6 +233,7 @@ func (e *Engine) Stats() Stats {
 		SummariesSent: e.c.summariesSent.Load(), BundlesSent: e.c.bundlesSent.Load(),
 		Retransmissions: e.c.retransmissions.Load(), BundlesAcked: e.c.bundlesAcked.Load(),
 		BundlesGivenUp: e.c.bundlesGivenUp.Load(), BundlesReceived: e.c.bundlesReceived.Load(),
+		ReceiptsSent: e.c.receiptsSent.Load(), BundlesPurged: e.c.bundlesPurged.Load(),
 	}
 }
 
@@ -346,6 +381,8 @@ func (e *Engine) readLoop(ctx context.Context) error {
 			e.onBundle(ctx, f.GetSender(), from, body.Bundle)
 		case *dtnpb.Frame_Ack:
 			e.onAck(f.GetSender(), body.Ack)
+		case *dtnpb.Frame_Receipts:
+			e.onReceipts(ctx, f.GetSender(), body.Receipts)
 		}
 	}
 }
@@ -361,23 +398,36 @@ func (e *Engine) onBeacon(ctx context.Context, sender []byte, from net.Addr, b *
 	if u, ok := from.(*net.UDPAddr); ok {
 		addr = &net.UDPAddr{IP: u.IP, Port: int(b.GetPort()), Zone: u.Zone}
 	}
-	now := e.now()
 	e.mu.Lock()
+	p := e.touch(ctx, sender, addr, "beacon")
+	p.digest = b.GetStoreDigest()
+	e.mu.Unlock()
+	poke(p.wake)
+}
+
+// touch records that sender is in contact at addr, starting its session if
+// this is the first frame of a contact. Beacons are the usual start, but a
+// Summary or bundle proves contact too: delivery can beat mutual discovery
+// when our first beacon predated the neighbour's socket, and without a
+// neighbour entry we could not route its receipts back (ADR 0011). A contact
+// started that way still ends after PeerTimeout without beacons. Called
+// with e.mu held.
+func (e *Engine) touch(ctx context.Context, sender []byte, addr net.Addr, by string) *peer {
+	now := e.now()
 	p := e.peers[string(sender)]
 	if p == nil {
 		pctx, cancel := context.WithCancel(ctx)
 		p = &peer{
 			id: sender, name: identity.FormatID(sender), since: now, cancel: cancel,
-			known: map[string]bool{}, rto: e.cfg.InitialRTO,
-			wake: make(chan struct{}, 1), acks: make(chan string, 16),
+			known: map[string]bool{}, gave: map[string]bool{}, rto: e.cfg.InitialRTO,
+			wake: make(chan struct{}, 1), acks: make(chan ack, 16),
 		}
 		e.peers[string(sender)] = p
 		e.wg.Go(func() { e.session(pctx, p) })
-		e.log.Info("neighbour found", "peer", p.name, "addr", addr.String())
+		e.log.Info("neighbour found", "peer", p.name, "addr", addr.String(), "by", by)
 	}
-	p.addr, p.lastSeen, p.digest = addr, now, b.GetStoreDigest()
-	e.mu.Unlock()
-	poke(p.wake)
+	p.addr, p.lastSeen = addr, now
+	return p
 }
 
 func poke(ch chan struct{}) {
@@ -387,10 +437,14 @@ func poke(ch chan struct{}) {
 	}
 }
 
-// onSummary answers with a Request for every listed bundle this node
-// neither stores nor has delivered. It replies to the datagram's source, so
-// it works even before the sender's beacon has arrived.
+// onSummary answers with a Request for every listed bundle this node does
+// not know, then with the receipts it holds for listed bundles, so the
+// sender can stop carrying those. It replies to the datagram's source, so it
+// works even before the sender's beacon has arrived.
 func (e *Engine) onSummary(ctx context.Context, sender []byte, from net.Addr, s *dtnpb.Summary) {
+	e.mu.Lock()
+	e.touch(ctx, sender, from, "summary")
+	e.mu.Unlock()
 	ids := make([][]byte, 0, len(s.GetIds()))
 	for _, id := range s.GetIds() {
 		if len(id) == wire.IDSize {
@@ -407,6 +461,71 @@ func (e *Engine) onSummary(ctx context.Context, sender []byte, from net.Addr, s 
 	e.log.Debug("summary received", "peer", identity.FormatID(sender), "offered", len(s.GetIds()), "wanted", len(want))
 	if err := e.send(from, &dtnpb.Frame{Body: &dtnpb.Frame_Request{Request: &dtnpb.Request{Ids: want, Round: s.GetRound()}}}); err != nil {
 		e.log.Debug("request send failed", "err", err)
+	}
+	if len(want) == len(ids) {
+		return // wants everything, so holds no receipt for any of it
+	}
+	rs, err := e.node.ReceiptsFor(ctx, ids)
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.Error("receipt lookup failed", "err", err)
+		}
+		return
+	}
+	// Unacknowledged: if a Receipts frame is lost, the sender keeps its copy
+	// and the receipt goes out again the next time it offers the bundle.
+	for chunk := range slices.Chunk(rs, wire.MaxReceiptsPerFrame) {
+		if err := e.send(from, &dtnpb.Frame{Body: &dtnpb.Frame_Receipts{Receipts: &dtnpb.Receipts{Receipts: chunk}}}); err != nil {
+			e.log.Debug("receipts send failed", "err", err)
+			return
+		}
+		e.c.receiptsSent.Add(uint64(len(chunk)))
+	}
+}
+
+// onReceipts applies receipts a neighbour sent for bundles we offered it.
+func (e *Engine) onReceipts(ctx context.Context, sender []byte, rs *dtnpb.Receipts) {
+	for _, r := range rs.GetReceipts() {
+		e.applyReceipt(ctx, sender, r)
+	}
+}
+
+// applyReceipt purges our copy if r is genuine; a bad receipt is logged and
+// counted, never applied.
+func (e *Engine) applyReceipt(ctx context.Context, sender []byte, r *dtnpb.Receipt) {
+	purged, err := e.node.ApplyReceipt(ctx, r)
+	if err != nil {
+		if ctx.Err() == nil {
+			e.c.framesInvalid.Add(1)
+			e.log.Warn("receipt refused", "peer", identity.FormatID(sender), "err", err)
+		}
+		return
+	}
+	if !purged {
+		return
+	}
+	e.c.bundlesPurged.Add(1)
+	// Pass the receipt back to whoever gave us the bundle: under Epidemic or
+	// Spray-and-Wait it still carries a copy, and it is in contact now.
+	id := string(r.GetBundleId())
+	var back []*peer
+	e.mu.Lock()
+	for _, p := range e.peers {
+		if p.gave[id] {
+			delete(p.gave, id)
+			back = append(back, p)
+		}
+	}
+	e.mu.Unlock()
+	for _, p := range back {
+		e.mu.Lock()
+		addr := p.addr
+		e.mu.Unlock()
+		if err := e.send(addr, &dtnpb.Frame{Body: &dtnpb.Frame_Receipts{Receipts: &dtnpb.Receipts{Receipts: []*dtnpb.Receipt{r}}}}); err != nil {
+			e.log.Debug("receipt send failed", "err", err)
+			continue
+		}
+		e.c.receiptsSent.Add(1)
 	}
 }
 
@@ -435,7 +554,9 @@ func (e *Engine) onRequest(sender []byte, r *dtnpb.Request) {
 }
 
 // onBundle stores or delivers a bundle and acknowledges it once that is
-// durable. Bundles that fail verification are not acknowledged.
+// durable, attaching the delivery receipt if this node has one (it is the
+// destination, or a relay that already learned of the delivery). Bundles
+// that fail verification are not acknowledged.
 func (e *Engine) onBundle(ctx context.Context, sender []byte, from net.Addr, b *dtnpb.Bundle) {
 	v, out, err := e.node.Accept(ctx, b)
 	if err != nil {
@@ -445,9 +566,24 @@ func (e *Engine) onBundle(ctx context.Context, sender []byte, from net.Addr, b *
 	if out == node.Stored || out == node.Delivered {
 		e.c.bundlesReceived.Add(1)
 	}
-	e.log.Debug("bundle received", "peer", identity.FormatID(sender), "id", identity.FormatID(v.ID), "outcome", out.String(), "hops", b.GetHopCount())
-	if err := e.send(from, &dtnpb.Frame{Body: &dtnpb.Frame_Ack{Ack: &dtnpb.Ack{BundleId: v.ID}}}); err != nil {
+	e.mu.Lock()
+	p := e.touch(ctx, sender, from, "bundle")
+	p.known[string(v.ID)] = true // never offer a bundle back to where it came from
+	if out == node.Stored {
+		p.gave[string(v.ID)] = true
+	}
+	e.mu.Unlock()
+	e.log.Debug("bundle received", "peer", identity.FormatID(sender), "id", identity.FormatID(v.ID), "outcome", out.String(), "hops", b.GetHopCount(), "copies", b.GetCopiesLeft())
+	a := &dtnpb.Ack{BundleId: v.ID}
+	if a.Receipt, err = e.node.Receipt(ctx, v.ID); err != nil {
+		e.log.Error("receipt lookup failed", "err", err)
+	}
+	if err := e.send(from, &dtnpb.Frame{Body: &dtnpb.Frame_Ack{Ack: a}}); err != nil {
 		e.log.Debug("ack send failed", "err", err)
+		return
+	}
+	if a.Receipt != nil {
+		e.c.receiptsSent.Add(1)
 	}
 }
 
@@ -459,7 +595,7 @@ func (e *Engine) onAck(sender []byte, a *dtnpb.Ack) {
 		return
 	}
 	select {
-	case p.acks <- string(a.GetBundleId()):
+	case p.acks <- ack{id: string(a.GetBundleId()), receipt: a.GetReceipt()}:
 	default: // only stale acks can pile up; the session drains them
 	}
 }
@@ -559,22 +695,62 @@ func (e *Engine) summarize(ctx context.Context, p *peer) {
 // transfer sends one bundle stop-and-wait until it is acknowledged, the
 // attempts run out, or the contact ends.
 func (e *Engine) transfer(ctx context.Context, p *peer, en store.Entry) {
+	// Reserve the hand-over first, against the current budget rather than
+	// the one listed in the Summary: another session may have spent some.
+	var h routing.Handover
+	var spent uint32
+	allowed := true
+	err := e.node.Store().UpdateCopies(ctx, en.ID, func(cur uint32) uint32 {
+		en.Copies = cur
+		if !e.cfg.Router.Offer(en, p.id) {
+			allowed = false
+			return cur
+		}
+		h = e.cfg.Router.Handover(en, p.id)
+		spent = cur - min(h.Keep, cur)
+		return h.Keep
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return // expired, evicted or purged since the Summary
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.Error("store update failed", "err", err)
+		}
+		return
+	}
+	if !allowed {
+		return // its copies went to another neighbour meanwhile
+	}
+	if !e.send1(ctx, p, en, h) && spent > 0 {
+		// Not acknowledged: give the copies back. If the peer did store it
+		// and only every ack was lost (MaxAttempts in a row), it keeps the
+		// given copies too and the network holds up to Give more than L
+		// (ADR 0009). Losing copies instead would cost delivery.
+		_ = e.node.Store().UpdateCopies(context.WithoutCancel(ctx), en.ID, func(cur uint32) uint32 { return cur + spent })
+	}
+}
+
+// send1 transmits the bundle with the hand-over's copy budget and reports
+// whether it was acknowledged.
+func (e *Engine) send1(ctx context.Context, p *peer, en store.Entry, h routing.Handover) bool {
 	data, err := e.node.Store().Get(ctx, en.ID)
 	if errors.Is(err, store.ErrNotFound) {
-		return // expired or evicted since the Summary
+		return false
 	}
 	if err != nil {
 		if ctx.Err() == nil {
 			e.log.Error("store read failed", "err", err)
 		}
-		return
+		return false
 	}
 	b := &dtnpb.Bundle{}
 	if err := proto.Unmarshal(data, b); err != nil {
 		e.log.Error("stored bundle unreadable", "id", identity.FormatID(en.ID), "err", err)
-		return
+		return false
 	}
 	b.HopCount++
+	b.CopiesLeft = h.Give
 	f := &dtnpb.Frame{Body: &dtnpb.Frame_Bundle{Bundle: b}}
 	want := string(en.ID)
 
@@ -591,12 +767,12 @@ func (e *Engine) transfer(ctx context.Context, p *peer, en store.Entry) {
 		} else {
 			e.c.retransmissions.Add(1)
 		}
-		if e.awaitAck(ctx, p, want, rto) {
-			e.acked(ctx, p, en, attempt, e.now().Sub(sent))
-			return
+		if a, ok := e.awaitAck(ctx, p, want, rto); ok {
+			e.acked(ctx, p, en, h, a, attempt, e.now().Sub(sent))
+			return true
 		}
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		e.mu.Lock()
 		p.rto = min(2*p.rto, e.cfg.MaxRTO) // RFC 6298 §5.5: back off
@@ -604,26 +780,27 @@ func (e *Engine) transfer(ctx context.Context, p *peer, en store.Entry) {
 	}
 	e.c.bundlesGivenUp.Add(1)
 	e.log.Info("bundle not acknowledged, will offer again", "peer", p.name, "id", identity.FormatID(en.ID), "attempts", e.cfg.MaxAttempts)
+	return false
 }
 
-func (e *Engine) awaitAck(ctx context.Context, p *peer, want string, timeout time.Duration) bool {
+func (e *Engine) awaitAck(ctx context.Context, p *peer, want string, timeout time.Duration) (ack, bool) {
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return false
+			return ack{}, false
 		case <-t.C:
-			return false
-		case id := <-p.acks:
-			if id == want {
-				return true
+			return ack{}, false
+		case a := <-p.acks:
+			if a.id == want {
+				return a, true
 			} // otherwise a late ack for an earlier bundle: keep waiting
 		}
 	}
 }
 
-func (e *Engine) acked(ctx context.Context, p *peer, en store.Entry, attempt int, rtt time.Duration) {
+func (e *Engine) acked(ctx context.Context, p *peer, en store.Entry, h routing.Handover, a ack, attempt int, rtt time.Duration) {
 	e.c.bundlesAcked.Add(1)
 	e.mu.Lock()
 	p.known[string(en.ID)] = true
@@ -631,8 +808,11 @@ func (e *Engine) acked(ctx context.Context, p *peer, en store.Entry, attempt int
 		e.sampleRTT(p, rtt)
 	}
 	e.mu.Unlock()
-	e.log.Info("bundle forwarded", "peer", p.name, "id", identity.FormatID(en.ID), "attempts", attempt, "rtt", rtt.String())
-	if e.cfg.Router.Forwarded(en, p.id) {
+	e.log.Info("bundle forwarded", "peer", p.name, "id", identity.FormatID(en.ID), "attempts", attempt, "rtt", rtt.String(), "copies_given", h.Give)
+	if a.receipt != nil {
+		e.applyReceipt(ctx, p.id, a.receipt) // deletes our copy if genuine
+	}
+	if h.DropLocal {
 		if err := e.node.Store().Delete(ctx, en.ID); err != nil && ctx.Err() == nil {
 			e.log.Error("delete after forwarding failed", "err", err)
 		}

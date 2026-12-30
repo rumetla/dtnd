@@ -140,14 +140,18 @@ func printInbox(w io.Writer, msgs []api.Message) error {
 }
 
 func printStore(w io.Writer, info api.StoreInfo) error {
-	fmt.Fprintf(w, "%d bundles, %d bytes stored; %d messages in inbox\n", info.Bundles, info.Bytes, info.Inbox)
+	fmt.Fprintf(w, "%d bundles, %d bytes stored; %d messages in inbox; %d delivery receipts\n", info.Bundles, info.Bytes, info.Inbox, info.Receipts)
 	if len(info.List) == 0 {
 		return nil
 	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tTO\tPRIORITY\tEXPIRES\tSIZE")
+	fmt.Fprintln(tw, "ID\tTO\tPRIORITY\tEXPIRES\tSIZE\tCOPIES")
 	for _, b := range info.List {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", short(b.ID), short(b.Destination), b.Priority, b.Expires.Local().Format(time.DateTime), b.Size)
+		copies := "-"
+		if b.Copies > 0 {
+			copies = fmt.Sprint(b.Copies)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n", short(b.ID), short(b.Destination), b.Priority, b.Expires.Local().Format(time.DateTime), b.Size, copies)
 	}
 	return tw.Flush()
 }
@@ -167,9 +171,9 @@ func printPeers(w io.Writer, p api.Peers) error {
 		}
 	}
 	st := p.Stats
-	_, err := fmt.Fprintf(w, "bundles: %d sent, %d retransmitted, %d acked, %d given up, %d received; frames: %d sent, %d received, %d invalid\n",
-		st.BundlesSent, st.Retransmissions, st.BundlesAcked, st.BundlesGivenUp, st.BundlesReceived,
-		st.FramesSent, st.FramesReceived, st.FramesInvalid)
+	_, err := fmt.Fprintf(w, "bundles: %d sent, %d retransmitted, %d acked, %d given up, %d received, %d purged by receipts; receipts sent: %d; frames: %d sent, %d received, %d invalid\n",
+		st.BundlesSent, st.Retransmissions, st.BundlesAcked, st.BundlesGivenUp, st.BundlesReceived, st.BundlesPurged,
+		st.ReceiptsSent, st.FramesSent, st.FramesReceived, st.FramesInvalid)
 	return err
 }
 

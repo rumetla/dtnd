@@ -39,6 +39,7 @@ const (
 	MaxHeaderSize         = 160 // generous upper bound on a serialized BundleHeader
 	MaxPlaintextSize      = 800 // application payload budget per bundle; see TestBundleBudget
 	MaxIDsPerSummaryFrame = 60  // see TestSummaryBudget
+	MaxReceiptsPerFrame   = 6   // see TestReceiptsBudget
 )
 
 // Errors returned by Encode and Decode. Callers match them with errors.Is.

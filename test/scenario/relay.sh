@@ -9,6 +9,7 @@
 #
 #   make docker-prebuilt && test/scenario/relay.sh     # results in results/relay-<time>/
 #   ROUTER=direct test/scenario/relay.sh               # expected to FAIL phase 1: no relaying
+#   LOG_LEVEL=debug test/scenario/relay.sh             # per-frame logs in results/.../r*.log
 #
 # Needs: docker, and root or docker-group access.
 set -euo pipefail
@@ -41,7 +42,7 @@ docker rm -f "${NODES[@]/#/dtn-}" >/dev/null 2>&1 || true
 docker network rm "$NET" >/dev/null 2>&1 || true
 
 ctl() { local n=$1; shift; docker exec "dtn-$n" dtnctl -data-dir /var/lib/dtnd "$@"; }
-neighbours() { ctl "$1" peers | sed -n 's/^router [a-z]*, \([0-9]*\) neighbours$/\1/p'; }
+neighbours() { ctl "$1" peers | sed -n 's/^router [a-z-]*, \([0-9]*\) neighbours$/\1/p'; }
 inbox_count() { ctl "$1" inbox | grep -c -v -e '^RECEIVED' -e '^inbox is empty' || true; }
 ms_now() { date +%s%3N; }
 
@@ -65,7 +66,7 @@ docker network create --subnet "$SUBNET" "$NET" >/dev/null
 for n in "${NODES[@]}"; do
   docker run -d --name "dtn-$n" --hostname "$n" --network "$NET" --ip "${IP[$n]}" --cap-add NET_ADMIN "$IMAGE" \
     sh -c 'until [ -e /tmp/go ]; do sleep 0.1; done; exec dtnd "$@"' dtnd \
-    -data-dir /var/lib/dtnd -log-format text -router "$ROUTER" -beacon-interval "$BEACON" >/dev/null
+    -data-dir /var/lib/dtnd -log-format text -log-level "${LOG_LEVEL:-info}" -router "$ROUTER" -beacon-interval "$BEACON" >/dev/null
 done
 # Silent cut between r1 and r3, on both receivers.
 docker exec dtn-r1 iptables -A INPUT -s "${IP[r3]}" -j DROP

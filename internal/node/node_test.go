@@ -148,3 +148,89 @@ func TestRunExpiry(t *testing.T) {
 		}
 	})
 }
+
+func newNodeWith(t *testing.T, opts Options) *Node {
+	t.Helper()
+	id, err := identity.Generate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "store.db"), store.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	opts.Logger = quiet
+	return New(id, st, opts)
+}
+
+func TestReceiptsPurgeRelayCopies(t *testing.T) {
+	ctx := context.Background()
+	src := newNodeWith(t, Options{})
+	relay := newNodeWith(t, Options{})
+	dst := newNodeWith(t, Options{Receipts: true})
+
+	b, err := bundle.Create(src.Identity(), bundle.Params{Destination: dst.Identity().Contact(), Payload: []byte("hi"), Lifetime: time.Hour, Now: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, out, err := relay.Accept(ctx, b); err != nil || out != Stored {
+		t.Fatalf("relay: %v %v", out, err)
+	}
+	v, out, err := dst.Accept(ctx, b)
+	if err != nil || out != Delivered {
+		t.Fatalf("destination: %v %v", out, err)
+	}
+	r, err := dst.Receipt(ctx, v.ID)
+	if err != nil || r == nil {
+		t.Fatalf("destination issued no receipt: %v", err)
+	}
+
+	// A receipt signed by anyone but the destination is refused.
+	forged := bundle.CreateReceipt(src.Identity(), v.ID)
+	if purged, err := relay.ApplyReceipt(ctx, forged); purged || !errors.Is(err, bundle.ErrBadReceipt) {
+		t.Fatalf("forged receipt: purged=%v err=%v", purged, err)
+	}
+	if ok, _ := relay.Store().Has(ctx, v.ID); !ok {
+		t.Fatal("forged receipt deleted the bundle")
+	}
+
+	if purged, err := relay.ApplyReceipt(ctx, r); !purged || err != nil {
+		t.Fatalf("genuine receipt: purged=%v err=%v", purged, err)
+	}
+	if ok, _ := relay.Store().Has(ctx, v.ID); ok {
+		t.Fatal("bundle still stored after its receipt")
+	}
+	// The relay keeps the receipt to pass on, and will not take the bundle back.
+	if kept, _ := relay.Receipt(ctx, v.ID); kept == nil {
+		t.Fatal("relay did not keep the receipt")
+	}
+	if _, out, _ := relay.Accept(ctx, b); out != Duplicate {
+		t.Fatalf("purged bundle accepted again: %v", out)
+	}
+	// A receipt for a bundle a node never held cannot be checked: ignored.
+	if purged, err := src.ApplyReceipt(ctx, r); purged || err != nil {
+		t.Fatalf("receipt for an unknown bundle: %v %v", purged, err)
+	}
+}
+
+func TestSendStampsCopiesAndNotifies(t *testing.T) {
+	ctx := context.Background()
+	n := newNodeWith(t, Options{InitialCopies: 8})
+	calls := 0
+	n.OnStored(func() { calls++ })
+	other, _ := identity.Generate(nil)
+	res, err := n.Send(ctx, other.Contact(), []byte("x"), dtnpb.Priority_PRIORITY_NORMAL, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := n.Store().Entry(ctx, res.ID); e.Copies != 8 {
+		t.Fatalf("copies %d, want 8", e.Copies)
+	}
+	if calls != 1 {
+		t.Fatalf("OnStored called %d times", calls)
+	}
+	if _, err := n.Send(ctx, n.Identity().Contact(), []byte("self"), dtnpb.Priority_PRIORITY_NORMAL, time.Hour); err != nil || calls != 1 {
+		t.Fatalf("delivery to self notified the forwarder: calls=%d err=%v", calls, err)
+	}
+}

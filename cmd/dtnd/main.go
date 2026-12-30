@@ -70,7 +70,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	maxBundles := fs.Int("max-bundles", 10000, "maximum stored bundles (0 = unlimited)")
 	maxBytes := fs.Int64("max-bytes", 64<<20, "maximum stored bundle bytes (0 = unlimited)")
 	expiryEvery := fs.Duration("expiry-interval", 30*time.Second, "how often expired bundles are deleted")
-	routerName := fs.String("router", "epidemic", "forwarding `strategy`: "+strings.Join(routing.Names, " or "))
+	routerName := fs.String("router", "epidemic", "forwarding `strategy`: "+strings.Join(routing.Names, ", "))
+	copies := fs.Uint("copies", routing.DefaultCopies, "Spray-and-Wait copies L per new bundle (ADR 0009)")
+	receipts := fs.Bool("receipts", true, "sign delivery receipts so relays stop carrying delivered bundles (ADR 0011)")
 	beaconEvery := fs.Duration("beacon-interval", 3*time.Second, "mean time between discovery beacons (ADR 0004)")
 	beaconTo := fs.String("beacon-to", "", "comma-separated `addresses` to send beacons to (default: IPv4 broadcast on the -listen port; \"none\": never beacon, only answer)")
 	if err := fs.Parse(args); err != nil {
@@ -82,7 +84,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if *beaconEvery <= 0 {
 		return errors.New("-beacon-interval must be positive")
 	}
-	router, err := routing.Parse(*routerName)
+	if *copies > 1<<16 {
+		return errors.New("-copies is too large")
+	}
+	router, err := routing.Parse(*routerName, uint32(*copies)) //nolint:gosec // bounded above
 	if err != nil {
 		return fmt.Errorf("-router: %w", err)
 	}
@@ -114,7 +119,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer st.Close()
-	n := node.New(id, st, node.Options{Logger: logger})
+	n := node.New(id, st, node.Options{Logger: logger, InitialCopies: router.InitialCopies(), Receipts: *receipts})
 
 	// The API socket goes first: it also guarantees no other dtnd uses this data directory.
 	apiListener, err := api.Listen(filepath.Join(*dataDir, api.SocketName))
@@ -155,6 +160,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		"listen", conn.LocalAddr().String(),
 		"beacon_to", fmt.Sprint(targets),
 		"router", router.Name(),
+		"copies", router.InitialCopies(),
+		"receipts", *receipts,
 		"api", apiListener.Addr().String(),
 		"data_dir", *dataDir,
 	)

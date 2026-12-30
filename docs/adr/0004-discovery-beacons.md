@@ -27,6 +27,14 @@ carries. A neighbour is dropped after `PeerTimeout` = 4 intervals of
 silence: about three lost beacons, still correct at the +25% jitter extreme
 (3 × 1.25 < 4).
 
+Phase 3 amendment: a Summary or bundle from an unknown node also starts a
+contact, at the address the frame came from. Delivery can beat mutual
+discovery when a node's first beacon predates its neighbour's socket, and
+without a neighbour entry the node could not pass a delivery receipt back
+(ADR 0011). Such a contact still ends after `PeerTimeout` without beacons.
+Like beacons, these frames are unauthenticated, so a flood of forged ones
+can create short-lived sessions; the exposure is the same as forged beacons.
+
 The original plan said 1-2 s. The evidence below moved it to 3 s.
 
 ## Evidence

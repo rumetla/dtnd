@@ -20,8 +20,9 @@ do about each, and the condition under which we would reverse the decision.
 | [0006](0006-security-hpke-ed25519.md) | HPKE + Ed25519, self-certifying node IDs | Accepted |
 | [0007](0007-wire-format-protobuf.md) | Protocol Buffers wire format, signed header carried as bytes | Accepted |
 | [0008](0008-repository-and-tooling.md) | Repository layout, committed generated code, CI | Accepted |
-| [0009](0009-routing-and-priority.md) | Direct, Epidemic and Spray-and-Wait, plus priority classes | Proposed (Direct, Epidemic done; Spray-and-Wait Phase 3) |
+| [0009](0009-routing-and-priority.md) | Direct, Epidemic and Spray-and-Wait, plus priority classes | Proposed (all implemented; judged in Phase 5) |
 | [0010](0010-testbed-emulation.md) | Docker testbed: silent iptables cuts, pinned IPs, netem | Accepted |
+| [0011](0011-delivery-receipts.md) | Signed delivery receipts that follow the bundle's carriers | Accepted |
 
 "Proposed" means the decision guides the design now but is confirmed or
 reversed when its phase is implemented and measured.

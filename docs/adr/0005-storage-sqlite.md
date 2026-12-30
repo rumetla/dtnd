@@ -100,6 +100,10 @@ laptop and record the numbers here.
 - `go.sum` gains modernc.org/sqlite and its dependencies (pure Go) and
   mattn/go-sqlite3 (only compiled with `-tags cgosqlite`).
 - CI tests both drivers.
+- Schema v2 (Phase 3) adds `bundles.copies` and the `receipts` table.
+  `store.Open` migrates a v1 database in one transaction, so a crash leaves
+  the old schema, never a half-migrated one (`TestMigratesV1`), and refuses
+  a schema newer than its own (`TestRejectsNewerSchema`).
 
 ## Revisit when
 

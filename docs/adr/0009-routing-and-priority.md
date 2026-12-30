@@ -1,7 +1,7 @@
 # 0009. Direct, Epidemic and Spray-and-Wait, plus priority classes
 
-- Status: Proposed (Direct and Epidemic implemented in Phase 2; Spray-and-Wait in Phase 3; judged by Phase 5 results)
-- Date: 2026-10-28, updated 2026-11-09
+- Status: Proposed (all three implemented, Phases 2-3; judged by Phase 5 results)
+- Date: 2026-10-28, updated 2026-11-09 and 2026-12-30
 
 ## Context
 
@@ -25,14 +25,21 @@ DTN traffic does not: a few messages (SOS) matter far more than the rest.
 - The contribution measured in the report is the effect of priority under
   buffer and contact-time pressure.
 
-Implementation (Phase 2, `internal/routing`): a `Router` answers two
-questions, *offer this bundle to this neighbour?* and *after it acknowledged
-it, drop our copy?* Direct offers only to the destination and drops after
-handing over. Epidemic offers to everyone and drops only once the
-destination itself has the bundle. Priority needs no router code: the store
-lists bundles highest priority first, and Summaries follow that order.
-Spray-and-Wait is deferred to Phase 3 because it must rewrite the stored
-copy count (`Bundle.copies_left`) on every hand-over.
+Implementation (`internal/routing`): a `Router` answers *offer this bundle
+to this neighbour?* and, for a hand-over, *how many copies go with it, how
+many stay, and do we drop ours once it is acknowledged?* Direct offers only
+to the destination and drops after handing over. Epidemic offers to everyone
+and drops only once the destination itself has the bundle. Priority needs no
+router code: the store lists bundles highest priority first, and Summaries
+follow that order.
+
+Spray-and-Wait (Phase 3, `dtnd -router spray-and-wait -copies L`, default
+L = 8): the source stamps `Bundle.copies_left = L`; each node stores its
+budget in `bundles.copies`. A node with n > 1 copies gives floor(n/2) to
+each new neighbour and keeps the rest; with one copy it waits for the
+destination. The engine applies the split to the stored budget inside one
+store transaction *before* sending, so two sessions cannot both give away
+the same copies, and restores it if the transfer is not acknowledged.
 
 ## Evidence
 
@@ -65,6 +72,23 @@ copy count (`Bundle.copies_left`) on every hand-over.
 - `TestHigherPriorityGoesFirst`: an SOS bundle created after five normal ones
   arrives first.
 
+**Measured** (Phase 3)
+
+- `TestSprayBound` (pure logic): with L = 8, any order of binary hand-overs
+  ends with exactly 8 carriers holding one copy each.
+- `TestSprayAndWaitBoundsCopies` (in memory, 7 nodes all in range, the
+  destination absent, L = 4): exactly 4 nodes end up carrying the bundle,
+  holding 4 copies between them, and that stays so for ten more beacon
+  intervals.
+- `TestSprayAndWaitRelaysAcrossAHop` (in memory, L = 4, receipts off):
+  delivery through the relay, after which the source still holds 2 copies,
+  having sprayed half. `TestRelayOverRealUDP/spray-and-wait` does the same
+  over real UDP; there the delivery receipt then clears every copy (ADR 0011).
+- `ROUTER=spray-and-wait make scenario` (L = 8): with 30% netem loss, 20 of
+  20 messages arrive, in 9.7-20 s over the runs, like Epidemic. That is
+  expected in a three-node line, where there is only one relay to spray to.
+  The spread comes from the transfer protocol (docs/log.md, 2026-12-30).
+
 **Judgement**
 
 - Direct Delivery and Epidemic bracket every other strategy; if a run shows
@@ -87,7 +111,14 @@ copy count (`Bundle.copies_left`) on every hand-over.
 4. **Epidemic floods the slow broadcast-rate medium.** Partly mitigated:
    bundles go by unicast after discovery (ADR 0004); only beacons are broadcast.
 5. **Delivery receipts that purge copies add traffic.** They do, but they
-   free buffer space network-wide; Phase 3 measures both with and without.
+   free buffer space network-wide. Decided in ADR 0011; Phase 5 compares runs
+   with and without.
+6. **Lost acks can overspend the copy budget.** If a neighbour stores a
+   sprayed copy but every one of its acks is lost (6 in a row), the sender
+   restores the copies it gave, and up to n/2 extra copies exist. The
+   opposite choice, keeping them spent, would destroy copies on every
+   transfer failure. At 30% loss the overspending case is 0.3^6 ≈ 0.07% of
+   transfers; we accept it and state it.
 
 ## Consequences
 

@@ -2,6 +2,76 @@
 
 Newest first. Bring this to every supervisor meeting: done, blocked, next.
 
+## 2026-12-30 (Phase 3: Spray-and-Wait and delivery receipts)
+
+**Done**
+
+- Repository on GitHub with CI running for the first time. Lint (never run
+  before) found 34 issues, now fixed or annotated. Two flaky tests found on
+  a 2-CPU run: one was a real shutdown bug (a clean SIGTERM sometimes exited
+  with status 1), now fixed.
+- Spray-and-Wait (`-router spray-and-wait -copies L`, default 8): copy
+  budgets stored per bundle, split atomically before each hand-over and
+  restored if it fails (ADR 0009).
+- Signed delivery receipts (`-receipts`, default on): only the destination
+  can issue one; they reach the relays that carry the bundle, in the Ack,
+  in answer to an offer, and back along the delivery path; purged relays
+  refuse the bundle afterwards (ADR 0011, new).
+- New bundles are offered at once to neighbours in contact, instead of at
+  their next beacon (up to 3.75 s with defaults).
+- Store schema v2 with a tested migration from v1; `dtnctl store` shows copy
+  budgets and receipts, `dtnctl peers` shows receipt counters.
+
+**Changed from the plan, because of evidence**
+
+- Receipts now also go back to the neighbour that handed over the bundle.
+  Without that path, the container scenario showed the source purging only
+  1-3 of 21 delivered bundles during the contact; with it, 15-16 (the rest
+  were receipt frames lost to the 30% netem loss).
+- The receipt design follows Zhang et al.'s IMMUNE_TX scheme rather than
+  VACCINE: the paper finds similar buffer savings for both, and IMMUNE_TX
+  never sends receipts to nodes that do not carry the bundle.
+- The ADR's "at most one extra copy" bound for lost acks under
+  Spray-and-Wait was wrong: the bound is the size of the hand-over (ADR 0009
+  counterargument 6).
+
+**Measured** (laptop)
+
+- Containers, 1 s beacons, 30% netem loss on the relay: Epidemic and
+  Spray-and-Wait always deliver 20/20, and the relay ends holding 0 bundles
+  and 21 receipts. Time to deliver all 20 varies from 9.6 to 28.5 s.
+  An A/B run on the Phase 2 code gave 10.1-22.6 s, so this is not a Phase 3
+  regression. Debug logs show two causes in the transfer protocol (ADR 0003):
+  - A lost Request costs 3-4 s, because a Summary is retried only after
+    MaxRTO, at the next beacon.
+  - Once acks are lost, the RTO stays backed off at up to 3 s. Karn's rule
+    takes no RTT sample from retransmissions, so the RTO recovers only after
+    a first-attempt ack, which is rare at 30% loss.
+- In memory: Spray-and-Wait with L = 4 among 7 nodes gives exactly 4
+  carriers and 4 copies, and it stays so; a new bundle reaches a neighbour
+  in contact in milliseconds (the test fails at 0.5-1.1 s without the fix).
+
+**Open**
+
+- Decisions for the supervisor: how senders learn recipients' keys; who an
+  SOS is addressed to (any rescuer?); signed control frames or a stated
+  limitation; per-source SOS quota or cut.
+- `make bench` on the laptop (ADR 0005); Raspberry Pi benchmark (ADR 0006)
+  depends on having a Pi.
+- Dependabot PRs: actions v7, SQLite drivers, protobuf 1.36 (that one needs
+  `make proto`).
+- Transfer speed under loss (above). Candidate fixes:
+  - Echo a per-transmission number in the Ack, so every ack gives an RTT
+    sample (the idea behind TCP timestamps, RFC 7323).
+  - Retry an unanswered Summary with the same round after one RTO, instead
+    of a new round after MaxRTO. Keeping the round means a late Request
+    still matches, so the Phase 2 livelock cannot return.
+
+**Next (Phase 4)**
+
+- Scenario runner with contact schedules (ADR 0010), metrics collection
+  from `/v1/peers` and `/v1/store`, the delivery-against-overhead figures.
+
 ## 2026-11-09 (Phase 2: nodes talk to each other)
 
 **Done**

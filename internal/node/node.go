@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -22,21 +23,30 @@ import (
 // Node is one dtnd instance. Its methods are safe for concurrent use as long
 // as the Store is (store.SQLite serializes access).
 type Node struct {
-	id    *identity.Identity
-	store store.Store
-	now   func() time.Time
-	log   *slog.Logger
+	id       *identity.Identity
+	store    store.Store
+	now      func() time.Time
+	log      *slog.Logger
+	copies   uint32
+	receipts bool
+	onStored atomic.Pointer[func()]
 }
 
 // Options configure a Node. Zero values pick defaults.
 type Options struct {
 	Now    func() time.Time // defaults to time.Now
 	Logger *slog.Logger     // defaults to slog.Default()
+	// InitialCopies is the Spray-and-Wait budget of bundles this node
+	// creates (routing.Router.InitialCopies); 0 when copies are not counted.
+	InitialCopies uint32
+	// Receipts makes the node sign a delivery receipt for every bundle
+	// delivered to it (ADR 0011).
+	Receipts bool
 }
 
 // New returns a node using id and st.
 func New(id *identity.Identity, st store.Store, opts Options) *Node {
-	n := &Node{id: id, store: st, now: opts.Now, log: opts.Logger}
+	n := &Node{id: id, store: st, now: opts.Now, log: opts.Logger, copies: opts.InitialCopies, receipts: opts.Receipts}
 	if n.now == nil {
 		n.now = time.Now
 	}
@@ -51,6 +61,11 @@ func (n *Node) Identity() *identity.Identity { return n.id }
 
 // Store returns the node's store.
 func (n *Node) Store() store.Store { return n.store }
+
+// OnStored registers f to be called after every bundle newly stored for
+// forwarding, so the convergence layer can offer it without waiting for the
+// next beacon. f must not block.
+func (n *Node) OnStored(f func()) { n.onStored.Store(&f) }
 
 // Outcome says what Accept did with a bundle.
 type Outcome int
@@ -95,6 +110,7 @@ func (n *Node) Send(ctx context.Context, dst identity.Contact, payload []byte, p
 	if err != nil {
 		return SendResult{}, err
 	}
+	b.CopiesLeft = n.copies // unsigned: changes at every hand-over
 	v, out, err := n.Accept(ctx, b)
 	if err != nil {
 		return SendResult{}, err
@@ -107,7 +123,8 @@ func (n *Node) Send(ctx context.Context, dst identity.Contact, payload []byte, p
 
 // Accept verifies a bundle and then delivers it, stores it, or drops it.
 // Verification failures are returned as errors wrapping bundle.ErrInvalid or
-// bundle.ErrBadSig; the bundle is never stored in that case.
+// bundle.ErrBadSig; the bundle is never stored in that case. A bundle with a
+// delivery receipt on file is a Duplicate: it already arrived.
 func (n *Node) Accept(ctx context.Context, b *dtnpb.Bundle) (*bundle.Verified, Outcome, error) {
 	v, err := bundle.Verify(b)
 	if err != nil {
@@ -116,6 +133,11 @@ func (n *Node) Accept(ctx context.Context, b *dtnpb.Bundle) (*bundle.Verified, O
 	now := n.now()
 	if v.Expired(now) {
 		return v, Expired, nil
+	}
+	if rs, err := n.store.Receipts(ctx, [][]byte{v.ID}); err != nil {
+		return v, 0, err
+	} else if rs[string(v.ID)] != nil {
+		return v, Duplicate, nil
 	}
 
 	if bytes.Equal(v.Header.GetDestination(), n.id.NodeID()) {
@@ -130,6 +152,12 @@ func (n *Node) Accept(ctx context.Context, b *dtnpb.Bundle) (*bundle.Verified, O
 		if err != nil {
 			return v, 0, err
 		}
+		if n.receipts {
+			// Also for duplicates: the earlier receipt may predate -receipts.
+			if err := n.storeReceipt(ctx, bundle.CreateReceipt(n.id, v.ID), v.ExpiresAt()); err != nil {
+				return v, 0, err
+			}
+		}
 		if !fresh {
 			return v, Duplicate, nil
 		}
@@ -143,7 +171,7 @@ func (n *Node) Accept(ctx context.Context, b *dtnpb.Bundle) (*bundle.Verified, O
 	}
 	res, err := n.store.Put(ctx, store.Meta{
 		ID: v.ID, Priority: int32(v.Priority()), Created: v.Created(), Expires: v.ExpiresAt(),
-		Destination: v.Header.GetDestination(),
+		Destination: v.Header.GetDestination(), Copies: b.GetCopiesLeft(),
 	}, data, now)
 	if errors.Is(err, store.ErrFull) {
 		n.log.Warn("bundle rejected, store full", "id", identity.FormatID(v.ID), "priority", v.Priority().String())
@@ -158,8 +186,76 @@ func (n *Node) Accept(ctx context.Context, b *dtnpb.Bundle) (*bundle.Verified, O
 	if !res.Stored {
 		return v, Duplicate, nil
 	}
-	n.log.Info("bundle stored", "id", identity.FormatID(v.ID), "destination", identity.FormatID(v.Header.GetDestination()), "priority", v.Priority().String())
+	n.log.Info("bundle stored", "id", identity.FormatID(v.ID), "destination", identity.FormatID(v.Header.GetDestination()), "priority", v.Priority().String(), "copies", b.GetCopiesLeft())
+	if f := n.onStored.Load(); f != nil {
+		(*f)()
+	}
 	return v, Stored, nil
+}
+
+func (n *Node) storeReceipt(ctx context.Context, r *dtnpb.Receipt, expires time.Time) error {
+	data, err := proto.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = n.store.PutReceipt(ctx, r.GetBundleId(), data, expires)
+	return err
+}
+
+// Receipt returns the delivery receipt on file for a bundle, or nil.
+func (n *Node) Receipt(ctx context.Context, id []byte) (*dtnpb.Receipt, error) {
+	rs, err := n.ReceiptsFor(ctx, [][]byte{id})
+	if err != nil || len(rs) == 0 {
+		return nil, err
+	}
+	return rs[0], nil
+}
+
+// ReceiptsFor returns the receipts on file for those of ids that have one.
+func (n *Node) ReceiptsFor(ctx context.Context, ids [][]byte) ([]*dtnpb.Receipt, error) {
+	raw, err := n.store.Receipts(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	var out []*dtnpb.Receipt
+	for _, id := range ids {
+		data := raw[string(id)]
+		if data == nil {
+			continue
+		}
+		r := &dtnpb.Receipt{}
+		if err := proto.Unmarshal(data, r); err != nil {
+			return nil, fmt.Errorf("node: stored receipt unreadable: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// ApplyReceipt checks a delivery receipt against the bundle it names and,
+// if it is genuine, deletes this node's copy and keeps the receipt to pass
+// on. It reports whether a copy was purged. A receipt for a bundle this node
+// does not hold is ignored: without the bundle's header it cannot be
+// checked against the destination (ADR 0011).
+func (n *Node) ApplyReceipt(ctx context.Context, r *dtnpb.Receipt) (bool, error) {
+	e, err := n.store.Entry(ctx, r.GetBundleId())
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := bundle.VerifyReceipt(r, e.ID, e.Destination); err != nil {
+		return false, err
+	}
+	if err := n.storeReceipt(ctx, r, e.Expires); err != nil {
+		return false, err
+	}
+	if err := n.store.Delete(ctx, e.ID); err != nil {
+		return false, err
+	}
+	n.log.Info("bundle purged by delivery receipt", "id", identity.FormatID(e.ID))
+	return true, nil
 }
 
 // ExpireOnce deletes expired bundles and returns how many were deleted.

@@ -24,6 +24,8 @@ fetched copy, but still to be read in full.
 | --- | --- | --- |
 | [Vahdat & Becker, Epidemic Routing for Partially-Connected Ad Hoc Networks, Duke Univ.](https://cseweb.ucsd.edu/~vahdat/papers/epidemic.pdf) | Used | ADR 0009 |
 | [Spyropoulos, Psounis, Raghavendra, Efficient Routing in Intermittently Connected Mobile Networks: The Multiple-Copy Case, IEEE/ACM ToN 16(1), 2008](https://www.cs.uoi.gr/~epap/L05/downloads/lt/spyropoulos-multi.pdf) | Used | ADR 0009 |
+| [Zhang, Neglia, Kurose, Towsley, Performance Modeling of Epidemic Routing, NETWORKING 2006; journal version Computer Networks 51(10), 2007](https://storm.cis.fordham.edu/~zhang/papers/Zhang05_epidemic.pdf) | Used (§2.3-2.4 read) | ADR 0011 |
+| Haas & Small, A New Networking Model for Biological Applications of Ad Hoc Sensor Networks, IEEE/ACM ToN 14(1), 2006 | To read | ADR 0011 (origin of the recovery schemes, via Zhang et al.) |
 | [Mathis, Semke, Mahdavi, Ott, The Macroscopic Behavior of the TCP Congestion Avoidance Algorithm, CCR 27(3), 1997](https://courses.cs.duke.edu/fall24/compsci514/readings/mathis-tcpmodel-ccr97.pdf) | Used | ADR 0003 |
 | K. Fall, A Delay-Tolerant Network Architecture for Challenged Internets, SIGCOMM 2003 | To read | Introduction |
 | Keränen et al., The ONE Simulator for DTN Protocol Evaluation, 2009 | To read | Metrics (Phase 4) |

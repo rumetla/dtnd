@@ -80,6 +80,11 @@ includes a sequence number
 - 2026-11-09 (Phase 2): added `Summary.round` (field 4) and `Request.round`
   (field 2) so a Request names the Summary it answers (ADR 0003). New fields,
   no renumbering: a Phase 1 parser skips them, as the evolution rules intend.
+- 2026-12-30 (Phase 3): added `Receipt`, `Receipts` (`Frame.body` field 15)
+  and `Ack.receipt` (field 2) for delivery receipts (ADR 0011), and started
+  using `Bundle.copies_left` (Spray-and-Wait, ADR 0009). A Phase 2 node drops
+  a Receipts frame as an empty body and ignores `Ack.receipt`, so mixed
+  versions still forward, without purging.
 
 ## Revisit when
 

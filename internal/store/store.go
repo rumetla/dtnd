@@ -30,6 +30,9 @@ type Meta struct {
 	Created     time.Time
 	Expires     time.Time
 	Destination []byte
+	// Copies is this node's Spray-and-Wait copy budget for the bundle; 0 when
+	// the router does not count copies (ADR 0009).
+	Copies uint32
 }
 
 // Entry is a stored bundle's metadata as listed by Bundles.
@@ -61,6 +64,7 @@ type Stats struct {
 	Bytes      int64
 	ByPriority map[int32]int
 	Inbox      int
+	Receipts   int
 }
 
 // PutResult reports what Put did.
@@ -73,6 +77,8 @@ type PutResult struct {
 type Store interface {
 	Put(ctx context.Context, m Meta, data []byte, now time.Time) (PutResult, error)
 	Get(ctx context.Context, id []byte) ([]byte, error)
+	Entry(ctx context.Context, id []byte) (Entry, error)
+	UpdateCopies(ctx context.Context, id []byte, f func(uint32) uint32) error
 	Has(ctx context.Context, id []byte) (bool, error)
 	Unknown(ctx context.Context, ids [][]byte) ([][]byte, error)
 	IDs(ctx context.Context) ([][]byte, error)
@@ -81,6 +87,8 @@ type Store interface {
 	Delete(ctx context.Context, id []byte) error
 	DeleteExpired(ctx context.Context, now time.Time) (int, error)
 	Deliver(ctx context.Context, m Message) (bool, error)
+	PutReceipt(ctx context.Context, bundleID, data []byte, expires time.Time) (bool, error)
+	Receipts(ctx context.Context, ids [][]byte) (map[string][]byte, error)
 	Inbox(ctx context.Context) ([]Message, error)
 	Stats(ctx context.Context) (Stats, error)
 	Close() error
@@ -94,10 +102,11 @@ type SQLite struct {
 
 var _ Store = (*SQLite)(nil)
 
-const schemaVersion = 1
+// Schema history: 1 = Phase 1; 2 = bundles.copies and the receipts table (Phase 3).
+const schemaVersion = 2
 
 // setSchemaVersion is a literal (PRAGMA cannot take bound parameters).
-const setSchemaVersion = "PRAGMA user_version = 1"
+const setSchemaVersion = "PRAGMA user_version = 2"
 
 // Pragmas applied to the connection. FULL is deliberate: phones lose power
 // (dead batteries), and with synchronous=NORMAL in WAL mode a committed
@@ -118,7 +127,8 @@ CREATE TABLE IF NOT EXISTS bundles (
 	received_ms INTEGER NOT NULL,
 	destination BLOB NOT NULL,
 	size        INTEGER NOT NULL,
-	data        BLOB NOT NULL
+	data        BLOB NOT NULL,
+	copies      INTEGER NOT NULL DEFAULT 0
 );
 -- Eviction picks the lowest priority, then the oldest.
 CREATE INDEX IF NOT EXISTS bundles_rank ON bundles (priority, created_ms);
@@ -131,7 +141,20 @@ CREATE TABLE IF NOT EXISTS inbox (
 	received_ms INTEGER NOT NULL,
 	payload     BLOB NOT NULL
 );
+-- Delivery receipts (ADR 0011), kept until the bundle they name would expire.
+CREATE TABLE IF NOT EXISTS receipts (
+	bundle_id  BLOB PRIMARY KEY,
+	expires_ms INTEGER NOT NULL,
+	data       BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS receipts_expiry ON receipts (expires_ms);
 `
+
+// migrations[v] upgrades a database at schema version v to v+1. CREATE TABLE
+// IF NOT EXISTS in schema covers new tables; migrations change existing ones.
+var migrations = map[int]string{
+	1: `ALTER TABLE bundles ADD COLUMN copies INTEGER NOT NULL DEFAULT 0`,
+}
 
 // Open opens (or creates) the store at path.
 func Open(path string, limits Limits) (*SQLite, error) {
@@ -177,13 +200,22 @@ func (s *SQLite) init(ctx context.Context) error {
 	if version > schemaVersion {
 		return fmt.Errorf("store: database schema v%d is newer than this dtnd (v%d)", version, schemaVersion)
 	}
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
-		return fmt.Errorf("store: create schema: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx, setSchemaVersion); err != nil {
-		return fmt.Errorf("store: set schema version: %w", err)
-	}
-	return nil
+	// Upgrade, create and stamp in one transaction: a crash midway leaves
+	// the old schema, never a half-migrated one.
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		for v := version; v >= 1 && v < schemaVersion; v++ {
+			if _, err := tx.ExecContext(ctx, migrations[v]); err != nil {
+				return fmt.Errorf("store: migrate schema v%d to v%d: %w", v, v+1, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, schema); err != nil {
+			return fmt.Errorf("store: create schema: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, setSchemaVersion); err != nil {
+			return fmt.Errorf("store: set schema version: %w", err)
+		}
+		return nil
+	})
 }
 
 // Close closes the database.
@@ -197,9 +229,9 @@ func (s *SQLite) Put(ctx context.Context, m Meta, data []byte, now time.Time) (P
 	var res PutResult
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		r, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO bundles
-			(id, priority, created_ms, expires_ms, received_ms, destination, size, data)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.ID, m.Priority, m.Created.UnixMilli(), m.Expires.UnixMilli(), now.UnixMilli(), m.Destination, len(data), data)
+			(id, priority, created_ms, expires_ms, received_ms, destination, size, data, copies)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			m.ID, m.Priority, m.Created.UnixMilli(), m.Expires.UnixMilli(), now.UnixMilli(), m.Destination, len(data), data, m.Copies)
 		if err != nil {
 			return err
 		}
@@ -257,6 +289,81 @@ func (s *SQLite) Get(ctx context.Context, id []byte) ([]byte, error) {
 	return data, err
 }
 
+// Entry returns a stored bundle's metadata.
+func (s *SQLite) Entry(ctx context.Context, id []byte) (Entry, error) {
+	var e Entry
+	var c, x, r int64
+	err := s.db.QueryRowContext(ctx, `SELECT id, priority, created_ms, expires_ms, received_ms, destination, size, copies
+		FROM bundles WHERE id = ?`, id).Scan(&e.ID, &e.Priority, &c, &x, &r, &e.Destination, &e.Size, &e.Copies)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Entry{}, ErrNotFound
+	}
+	if err != nil {
+		return Entry{}, err
+	}
+	e.Created, e.Expires, e.Received = time.UnixMilli(c), time.UnixMilli(x), time.UnixMilli(r)
+	return e, nil
+}
+
+// UpdateCopies replaces a bundle's copy budget with f(current), atomically:
+// two sessions splitting the same bundle's copies cannot both read the old
+// value. f runs once, inside the transaction. ErrNotFound if the bundle is gone.
+func (s *SQLite) UpdateCopies(ctx context.Context, id []byte, f func(uint32) uint32) error {
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		var cur uint32
+		err := tx.QueryRowContext(ctx, `SELECT copies FROM bundles WHERE id = ?`, id).Scan(&cur)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if next := f(cur); next != cur {
+			_, err = tx.ExecContext(ctx, `UPDATE bundles SET copies = ? WHERE id = ?`, next, id)
+		}
+		return err
+	})
+}
+
+// PutReceipt stores a delivery receipt until expires. It returns false if a
+// receipt for that bundle was already stored.
+func (s *SQLite) PutReceipt(ctx context.Context, bundleID, data []byte, expires time.Time) (bool, error) {
+	r, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO receipts (bundle_id, expires_ms, data) VALUES (?, ?, ?)`,
+		bundleID, expires.UnixMilli(), data)
+	if err != nil {
+		return false, err
+	}
+	n, err := r.RowsAffected()
+	return n == 1, err
+}
+
+// Receipts returns the stored receipts for those of ids that have one,
+// keyed by string(bundle ID).
+func (s *SQLite) Receipts(ctx context.Context, ids [][]byte) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT bundle_id, data FROM receipts WHERE bundle_id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...) //nolint:gosec // only "?" placeholders are joined; values are bound
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, data []byte
+		if err := rows.Scan(&id, &data); err != nil {
+			return nil, err
+		}
+		out[string(id)] = data
+	}
+	return out, rows.Err()
+}
+
 // Has reports whether a bundle is stored.
 func (s *SQLite) Has(ctx context.Context, id []byte) (bool, error) {
 	var one int
@@ -267,22 +374,25 @@ func (s *SQLite) Has(ctx context.Context, id []byte) (bool, error) {
 	return err == nil, err
 }
 
-// Unknown returns the IDs in ids that are neither stored nor already
-// delivered here, in their original order. A node never asks a neighbour
-// for a bundle it knows, so a delivered bundle is not pulled in again by
-// every relay that still carries a copy. One query answers a whole Summary.
+// Unknown returns the IDs in ids that are not stored, not delivered here and
+// not covered by a delivery receipt, in their original order. A node never
+// asks a neighbour for a bundle it knows, so a delivered bundle is not pulled
+// in again by every relay that still carries a copy. One query answers a
+// whole Summary.
 func (s *SQLite) Unknown(ctx context.Context, ids [][]byte) ([][]byte, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	in := "?" + strings.Repeat(",?", len(ids)-1)
-	args := make([]any, 0, 2*len(ids))
+	args := make([]any, 0, 3*len(ids))
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	args = append(args, args...)
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM bundles WHERE id IN (`+in+`) UNION SELECT id FROM inbox WHERE id IN (`+in+`)`, args...) //nolint:gosec // only "?" placeholders are joined; values are bound
+	args = append(args, append(args, args...)...)
+	// Only "?" placeholders are joined into the query; the values are bound.
+	q := `SELECT id FROM bundles WHERE id IN (` + in + `) UNION SELECT id FROM inbox WHERE id IN (` + in + `)` + //nolint:gosec // see above
+		` UNION SELECT bundle_id FROM receipts WHERE bundle_id IN (` + in + `)`
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -354,7 +464,7 @@ func (s *SQLite) IDs(ctx context.Context) ([][]byte, error) {
 
 // Bundles lists metadata of all stored bundles in offer order.
 func (s *SQLite) Bundles(ctx context.Context) ([]Entry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, priority, created_ms, expires_ms, received_ms, destination, size
+	rows, err := s.db.QueryContext(ctx, `SELECT id, priority, created_ms, expires_ms, received_ms, destination, size, copies
 		FROM bundles ORDER BY priority DESC, created_ms ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -364,7 +474,7 @@ func (s *SQLite) Bundles(ctx context.Context) ([]Entry, error) {
 	for rows.Next() {
 		var e Entry
 		var c, x, r int64
-		if err := rows.Scan(&e.ID, &e.Priority, &c, &x, &r, &e.Destination, &e.Size); err != nil {
+		if err := rows.Scan(&e.ID, &e.Priority, &c, &x, &r, &e.Destination, &e.Size, &e.Copies); err != nil {
 			return nil, err
 		}
 		e.Created, e.Expires, e.Received = time.UnixMilli(c), time.UnixMilli(x), time.UnixMilli(r)
@@ -379,8 +489,12 @@ func (s *SQLite) Delete(ctx context.Context, id []byte) error {
 	return err
 }
 
-// DeleteExpired removes bundles whose lifetime ended at or before now.
+// DeleteExpired removes bundles whose lifetime ended at or before now, and
+// receipts for bundles that would have. It returns the number of bundles.
 func (s *SQLite) DeleteExpired(ctx context.Context, now time.Time) (int, error) {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM receipts WHERE expires_ms <= ?`, now.UnixMilli()); err != nil {
+		return 0, err
+	}
 	r, err := s.db.ExecContext(ctx, `DELETE FROM bundles WHERE expires_ms <= ?`, now.UnixMilli())
 	if err != nil {
 		return 0, err
@@ -430,6 +544,9 @@ func (s *SQLite) Stats(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM inbox`).Scan(&st.Inbox); err != nil {
+		return st, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM receipts`).Scan(&st.Receipts); err != nil {
 		return st, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT priority, count(*) FROM bundles GROUP BY priority`)

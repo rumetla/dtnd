@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -321,5 +322,99 @@ func TestDigestTracksTheIDSet(t *testing.T) {
 	}
 	if bytes.Equal(digest(a), digest(b)) {
 		t.Fatal("digest did not change after a delete")
+	}
+}
+
+// TestMigratesV1 opens a database written by the Phase 1 schema: the bundle
+// survives, gains a zero copy budget, and receipts work.
+func TestMigratesV1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	db, err := sql.Open(driverName, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE bundles (id BLOB PRIMARY KEY, priority INTEGER NOT NULL, created_ms INTEGER NOT NULL,
+			expires_ms INTEGER NOT NULL, received_ms INTEGER NOT NULL, destination BLOB NOT NULL,
+			size INTEGER NOT NULL, data BLOB NOT NULL)`,
+		`CREATE TABLE inbox (id BLOB PRIMARY KEY, source BLOB NOT NULL, priority INTEGER NOT NULL,
+			created_ms INTEGER NOT NULL, received_ms INTEGER NOT NULL, payload BLOB NOT NULL)`,
+		`INSERT INTO bundles VALUES (x'01', 3, 1000, 999999999999999, 1000, x'02', 4, x'61626364')`,
+		`PRAGMA user_version = 1`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	db.Close()
+
+	s, err := Open(path, Limits{})
+	if err != nil {
+		t.Fatalf("open v1 database: %v", err)
+	}
+	defer s.Close()
+	var v int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != schemaVersion {
+		t.Fatalf("schema version %d %v", v, err)
+	}
+	e, err := s.Entry(ctx, []byte{1})
+	if err != nil || e.Copies != 0 || e.Priority != sos || e.Size != 4 {
+		t.Fatalf("migrated entry %+v %v", e, err)
+	}
+	if _, err := s.PutReceipt(ctx, []byte{1}, []byte("r"), t0); err != nil {
+		t.Fatalf("receipts table missing after migration: %v", err)
+	}
+}
+
+func TestUpdateCopies(t *testing.T) {
+	s, _ := open(t, Limits{})
+	m := meta("b", normal, t0)
+	m.Copies = 8
+	put(t, s, m)
+	if err := s.UpdateCopies(ctx, m.ID, func(c uint32) uint32 { return c / 2 }); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := s.Entry(ctx, m.ID); e.Copies != 4 {
+		t.Fatalf("copies %d, want 4", e.Copies)
+	}
+	if list, _ := s.Bundles(ctx); list[0].Copies != 4 {
+		t.Fatalf("Bundles lists copies %d", list[0].Copies)
+	}
+	if err := s.UpdateCopies(ctx, []byte("gone"), func(c uint32) uint32 { return c }); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing bundle: %v", err)
+	}
+	if _, err := s.Entry(ctx, []byte("gone")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Entry of missing bundle: %v", err)
+	}
+}
+
+func TestReceipts(t *testing.T) {
+	s, _ := open(t, Limits{})
+	fresh, err := s.PutReceipt(ctx, []byte("b1"), []byte("receipt-1"), t0.Add(time.Hour))
+	if err != nil || !fresh {
+		t.Fatalf("put: %v %v", fresh, err)
+	}
+	if again, _ := s.PutReceipt(ctx, []byte("b1"), []byte("other"), t0.Add(time.Hour)); again {
+		t.Fatal("duplicate receipt stored twice")
+	}
+	_, _ = s.PutReceipt(ctx, []byte("b2"), []byte("receipt-2"), t0.Add(time.Minute))
+
+	got, err := s.Receipts(ctx, [][]byte{[]byte("b1"), []byte("b2"), []byte("b3")})
+	if err != nil || len(got) != 2 || string(got["b1"]) != "receipt-1" {
+		t.Fatalf("Receipts = %q %v", got, err)
+	}
+	// A receipted bundle is known: nobody asks for it again.
+	if unk, _ := s.Unknown(ctx, [][]byte{[]byte("b1"), []byte("b3")}); fmt.Sprintf("%s", unk) != "[b3]" {
+		t.Fatalf("Unknown with receipts = %s", unk)
+	}
+	if st, _ := s.Stats(ctx); st.Receipts != 2 {
+		t.Fatalf("stats: %+v", st)
+	}
+	// Receipts expire with the bundle they name.
+	if _, err := s.DeleteExpired(ctx, t0.Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Receipts(ctx, [][]byte{[]byte("b1"), []byte("b2")}); len(got) != 1 || got["b2"] != nil {
+		t.Fatalf("after expiry: %q", got)
 	}
 }
